@@ -201,8 +201,9 @@ repository that contains it.
   GitHub-hosted image: install what is missing with `sudo apt-get`, or
   add it to `PACKAGES` (for instance `maven`, which `actions/setup-java`
   does not install).
-- The directory layout of GitHub-hosted runners: `HOME=/home/runner`,
-  workspace in `/home/runner/work/<repo>/<repo>`. `actions/cache` stores
+- The directory layout of GitHub-hosted runners: `HOME=/home/runner`
+  (also root's home in `/etc/passwd`, which Java reads instead of
+  `$HOME`), workspace in `/home/runner/work/<repo>/<repo>`. `actions/cache` stores
   the paths outside the workspace relative to it, so caches are shared
   with GitHub-hosted runs in both directions.
 - A private Docker daemon: `docker run`, `docker build`, buildx, Docker
