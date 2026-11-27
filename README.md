@@ -156,6 +156,8 @@ Every value can also be set in the environment.
 | `BASE_IMAGE`   | `myoung34/github-runner:ubuntu-noble` | Image the runner is built from.                                                                                         |
 | `IMAGE`        | `ghr-runner`                          | Name of the locally built runner image.                                                                                 |
 | `DIND_IMAGE`   | `docker:dind`                         | Image of the per-slot Docker daemon.                                                                                    |
+| `DIND_BIP`     | `10.233.0.1/24`                       | Address of the default bridge inside each slot.                                                                         |
+| `DIND_POOL`    | `10.233.0.0/16`                       | Subnets of the networks created inside each slot (services, job containers). Change it if the jobs must reach it.       |
 | `MIRROR_IMAGE` | `registry:3`                          | Image of the shared cache.                                                                                              |
 
 ## Routing jobs: CI_RUNNER

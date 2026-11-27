@@ -12,6 +12,8 @@ LABELS=${LABELS:-ghr}
 BASE_IMAGE=${BASE_IMAGE:-myoung34/github-runner:ubuntu-noble}
 IMAGE=${IMAGE:-ghr-runner}
 DIND_IMAGE=${DIND_IMAGE:-docker:dind}
+DIND_BIP=${DIND_BIP:-10.233.0.1/24}
+DIND_POOL=${DIND_POOL:-10.233.0.0/16}
 RUNNER_VAR=${RUNNER_VAR-CI_RUNNER}
 NAME_PREFIX=${NAME_PREFIX:-$(hostname -s)}
 MIRROR=${MIRROR-1}
@@ -138,6 +140,9 @@ start_dind() {
         -c 'rm -rf /x/* && cp -a /actions-runner/externals/. /x/'
 
     # The dind entrypoint would also listen on an unauthenticated TCP port.
+    # Left alone, the inner daemon picks its subnets among those of the host
+    # daemon and keeps them in its volume: once they overlap the network of
+    # the dind container, its gateway is local and the slot is offline.
     docker run -d --name "$dind" --privileged --restart unless-stopped \
         --network "$NETWORK" --init --entrypoint dind \
         -v "$BASE-$i-docker:/var/lib/docker" \
@@ -146,6 +151,7 @@ start_dind() {
         -v "$BASE-$i-sock:/ghr" \
         "$DIND_IMAGE" \
         dockerd --host=unix:///var/run/docker.sock --host=unix:///ghr/docker.sock \
+        --bip="$DIND_BIP" --default-address-pool="base=$DIND_POOL,size=24" \
         ${MIRROR:+--registry-mirror=http://$MIRROR_NAME:5000} \
         >/dev/null
 

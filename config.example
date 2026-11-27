@@ -26,5 +26,9 @@
 #BASE_IMAGE=myoung34/github-runner:ubuntu-noble
 #IMAGE=ghr-runner
 #DIND_IMAGE=docker:dind
+# Addresses of the networks inside each slot (services, job containers);
+# change them if they overlap a network the jobs must reach.
+#DIND_BIP=10.233.0.1/24
+#DIND_POOL=10.233.0.0/16
 #MIRROR_IMAGE=registry:3
 #NAME_PREFIX=$(hostname -s)
