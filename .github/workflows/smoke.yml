@@ -1,0 +1,26 @@
+name: Smoke test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  services:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y redis-tools
+      - run: redis-cli -h 127.0.0.1 ping
+
+  container:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    container: debian:trixie
+    steps:
+      - uses: actions/checkout@v7
+      - run: cat /etc/debian_version

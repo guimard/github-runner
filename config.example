@@ -1,0 +1,18 @@
+# Copy to "config" (sourced by ghr). Every value can be overridden by the
+# environment; the repository also by "ghr -r owner/repo".
+
+# Repository the runners register on (you must be admin of it).
+REPO=linagora/perl-Web-Session
+
+# Extra runner labels, comma separated (self-hosted, Linux and X64 are
+# always added by GitHub).
+#LABELS=ghr
+
+# Repository variable set to $LABELS while slots are up, deleted by the last
+# "ghr down". Empty to leave the repository variables alone.
+#RUNNER_VAR=CI_RUNNER
+
+#BASE_IMAGE=myoung34/github-runner:ubuntu-noble
+#IMAGE=ghr-runner
+#DIND_IMAGE=docker:dind
+#NAME_PREFIX=$(hostname -s)

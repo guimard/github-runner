@@ -1,0 +1,217 @@
+#!/bin/bash
+# Ephemeral self-hosted GitHub Actions runners, one Docker-in-Docker
+# daemon per slot. Usage: see README.md or "ghr help".
+set -euo pipefail
+
+DIR=$(dirname "$(readlink -f "$0")")
+[ -f "$DIR/config" ] && . "$DIR/config"
+
+REPO=${GHR_REPO:-${REPO:-}}
+LABELS=${LABELS:-ghr}
+BASE_IMAGE=${BASE_IMAGE:-myoung34/github-runner:ubuntu-noble}
+IMAGE=${IMAGE:-ghr-runner}
+DIND_IMAGE=${DIND_IMAGE:-docker:dind}
+RUNNER_VAR=${RUNNER_VAR-CI_RUNNER}
+NAME_PREFIX=${NAME_PREFIX:-$(hostname -s)}
+STATE=$DIR/run
+
+die() { echo "ghr: $*" >&2; exit 1; }
+log() { echo "[$(date '+%F %T')] $*"; }
+
+usage() {
+    cat <<EOF
+Usage: ghr [-r owner/repo] <command>
+
+  up [N]       start slots 1..N (default 1)
+  down [I...]  stop the given slots (default: all)
+  status       local slots and runners registered on GitHub
+  logs [I]     follow the log of slot I (default 1)
+  purge        down, then remove the volumes (image cache, work dirs)
+EOF
+}
+
+while getopts r:h opt; do
+    case $opt in
+        r) REPO=$OPTARG ;;
+        h) usage; exit 0 ;;
+        *) usage >&2; exit 1 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+case $cmd in help|-h|--help) usage; exit 0 ;; esac
+
+[ -n "$REPO" ] || die "no repository: set REPO in $DIR/config or use -r owner/repo"
+command -v gh >/dev/null || die "gh is required"
+SLUG=$(echo "${REPO##*/}" | tr -c 'a-zA-Z0-9_.\n-' '-')
+BASE=ghr-$SLUG
+GH_PREFIX=$NAME_PREFIX-$SLUG-
+mkdir -p "$STATE"
+
+pidfile() { echo "$STATE/$BASE-$1.pid"; }
+
+alive() {
+    local f
+    f=$(pidfile "$1")
+    [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null
+}
+
+slots() {
+    local f
+    for f in "$STATE/$BASE"-*.pid; do
+        [ -e "$f" ] || continue
+        f=${f##*/"$BASE"-}
+        echo "${f%.pid}"
+    done | sort -n
+}
+
+start_dind() {
+    local i=$1 dind=$BASE-$1-dind
+    if [ "$(docker inspect -f '{{.State.Running}}' "$dind" 2>/dev/null)" = true ]; then
+        return
+    fi
+    docker rm -f "$dind" >/dev/null 2>&1 || true
+
+    # Job containers (`container:`, services, docker actions) are created by
+    # the dind daemon, which resolves bind mounts on its own filesystem: the
+    # work dir and the runner's externals (node used by JS actions) must exist
+    # there at the same paths as in the runner container.
+    docker run --rm -v "$BASE-$i-externals:/x" --entrypoint sh "$IMAGE" \
+        -c 'rm -rf /x/* && cp -a /actions-runner/externals/. /x/'
+
+    # The dind entrypoint would also listen on an unauthenticated TCP port.
+    docker run -d --name "$dind" --privileged --restart unless-stopped \
+        --init --entrypoint dind \
+        -v "$BASE-$i-docker:/var/lib/docker" \
+        -v "$BASE-$i-work:/runner" \
+        -v "$BASE-$i-externals:/actions-runner/externals" \
+        -v "$BASE-$i-sock:/ghr" \
+        "$DIND_IMAGE" \
+        dockerd --host=unix:///var/run/docker.sock --host=unix:///ghr/docker.sock \
+        >/dev/null
+
+    local n=0
+    until docker exec "$dind" docker info >/dev/null 2>&1; do
+        n=$((n + 1))
+        [ $n -lt 60 ] || die "slot $i: dind daemon did not start"
+        sleep 1
+    done
+}
+
+# Each job gets a fresh runner container (--rm + EPHEMERAL), so nothing
+# installed by a job leaks into the next one. The registration token is
+# fetched here, on the host: the container never sees the gh credentials,
+# which any job could otherwise read through the Docker API.
+loop() {
+    local i=$1 dind=$BASE-$1-dind runner=$BASE-$1 token
+    while [ -f "$(pidfile "$i")" ]; do
+        if ! token=$(gh api -X POST "repos/$REPO/actions/runners/registration-token" -q .token); then
+            log "slot $i: cannot get a registration token, retrying in 30s"
+            sleep 30
+            continue
+        fi
+        log "slot $i: starting runner"
+        docker run --rm --name "$runner" --network "container:$dind" \
+            -e RUNNER_SCOPE=repo \
+            -e REPO_URL="https://github.com/$REPO" \
+            -e RUNNER_TOKEN="$token" \
+            -e RUNNER_NAME_PREFIX="$GH_PREFIX$i" \
+            -e RANDOM_RUNNER_SUFFIX=true \
+            -e LABELS="$LABELS" \
+            -e EPHEMERAL=1 \
+            -e DISABLE_AUTO_UPDATE=1 \
+            -e DISABLE_AUTOMATIC_DEREGISTRATION=true \
+            -e RUNNER_WORKDIR=/runner/work \
+            -e DOCKER_HOST=unix:///ghr/docker.sock \
+            -v "$BASE-$i-work:/runner" \
+            -v "$BASE-$i-sock:/ghr" \
+            "$IMAGE" || true
+        log "slot $i: runner exited"
+        [ -f "$(pidfile "$i")" ] && sleep 2
+    done
+}
+
+# Runners are not deregistered when their container stops (a registration
+# token cannot remove them): delete them through the API. Without a prefix,
+# only the offline runners of this host are removed.
+remove_runners() {
+    local prefix=${1:-$GH_PREFIX} id
+    for id in $(gh api --paginate "repos/$REPO/actions/runners" \
+        -q ".runners[] | select((.name | startswith(\"$prefix\")) and (${1:+(.busy | not) or} .status == \"offline\")) | .id"); do
+        gh api -X DELETE "repos/$REPO/actions/runners/$id" >/dev/null && echo "removed runner $id"
+    done
+}
+
+up() {
+    local n=${1:-1} i
+    [[ $n =~ ^[1-9][0-9]*$ ]] || die "invalid number of slots: $n"
+    docker build -q --pull --build-arg BASE_IMAGE="$BASE_IMAGE" -t "$IMAGE" "$DIR" >/dev/null
+    docker pull -q "$DIND_IMAGE" >/dev/null
+    for ((i = 1; i <= n; i++)); do
+        if alive "$i"; then
+            echo "slot $i: already running"
+            continue
+        fi
+        start_dind "$i"
+        # The loop runs while its pid file exists: create it before the loop
+        # starts, then store the loop's pid (its process group, for down).
+        echo $$ >"$(pidfile "$i")"
+        setsid nohup "$DIR/ghr" -r "$REPO" _loop "$i" >>"$STATE/$BASE-$i.log" 2>&1 </dev/null &
+        echo $! >"$(pidfile "$i")"
+        echo "slot $i: started (log: $STATE/$BASE-$i.log)"
+    done
+    if [ -n "$RUNNER_VAR" ]; then
+        gh variable set "$RUNNER_VAR" --repo "$REPO" --body "$LABELS" \
+            && echo "$REPO: $RUNNER_VAR=$LABELS"
+    fi
+}
+
+down() {
+    local i f pid list
+    list=${*:-$(slots)}
+    for i in $list; do
+        f=$(pidfile "$i")
+        pid=$(cat "$f" 2>/dev/null || true)
+        rm -f "$f"
+        [ -n "$pid" ] && kill -- "-$pid" 2>/dev/null || true
+        docker stop -t 30 "$BASE-$i" >/dev/null 2>&1 || true
+        docker rm -f "$BASE-$i-dind" >/dev/null 2>&1 || true
+        remove_runners "$GH_PREFIX$i-"
+        echo "slot $i: stopped"
+    done
+    if [ -n "$RUNNER_VAR" ] && [ -z "$(slots)" ]; then
+        gh variable delete "$RUNNER_VAR" --repo "$REPO" 2>/dev/null \
+            && echo "$REPO: $RUNNER_VAR removed, jobs go back to GitHub-hosted runners"
+    fi
+    remove_runners
+}
+
+status() {
+    local i state
+    echo "Local slots ($REPO):"
+    for i in $(slots); do
+        if alive "$i"; then state=running; else state="dead (run: ghr down $i)"; fi
+        echo "  $i: $state"
+    done
+    echo "Runners on GitHub:"
+    gh api --paginate "repos/$REPO/actions/runners" \
+        -q '.runners[] | "  \(.name)\t\(.status)\(if .busy then "\tbusy" else "" end)"'
+    if [ -n "$RUNNER_VAR" ]; then
+        echo "$RUNNER_VAR: $(gh variable get "$RUNNER_VAR" --repo "$REPO" 2>/dev/null || echo '(unset)')"
+    fi
+}
+
+case $cmd in
+    up) up "$@" ;;
+    down) down "$@" ;;
+    status) status ;;
+    logs) tail -F "$STATE/$BASE-${1:-1}.log" ;;
+    purge)
+        down
+        docker volume ls -q --filter "name=^$BASE-" | xargs -r docker volume rm
+        ;;
+    _loop) loop "$1" ;;
+    *) usage >&2; exit 1 ;;
+esac
