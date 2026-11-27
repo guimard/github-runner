@@ -125,15 +125,15 @@ organisation, not per user account.
 ghr [-r owner/repo] <command>
 ```
 
-| Command          | Effect                                                                                                                                                                           |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `up [N]`         | Rebuild the runner image (pulling the latest base image), start slots 1 to N (default 1), set `CI_RUNNER`. Running slots are left alone: `up 4` after `up 2` adds slots 3 and 4. |
-| `down [I...]`    | Stop the given slots (default: all) and delete their runners on GitHub. A job running on a stopped slot is cancelled. The last `down` deletes `CI_RUNNER`.                       |
-| `status`         | Local slots, runners registered on GitHub (online/offline, busy), `CI_RUNNER` and the size of the image cache.                                                                   |
-| `logs [I]`       | Follow the log of slot I (default 1): registrations, jobs taken, results.                                                                                                        |
-| `logs --job [I]` | Follow the output of the steps run by slot I, job after job.                                                                                                                     |
-| `purge`          | `down`, then delete the volumes of the slots (their Docker data and work directories).                                                                                           |
-| `purge --cache`  | `purge`, then empty the shared image cache. Refused while slots of another repository are running.                                                                               |
+| Command             | Effect                                                                                                                                                                           |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `up [N]`            | Rebuild the runner image (pulling the latest base image), start slots 1 to N (default 1), set `CI_RUNNER`. Running slots are left alone: `up 4` after `up 2` adds slots 3 and 4. |
+| `down [I...]`       | Stop the given slots (default: all) and delete their runners on GitHub. A job running on a stopped slot is cancelled. The last `down` deletes `CI_RUNNER`.                       |
+| `status`            | Local slots, runners registered on GitHub (online/offline, busy), `CI_RUNNER` and the size of the image cache.                                                                   |
+| `logs [I...]`       | Follow the runner logs of the given slots (default: all running slots): registrations, jobs taken, results.                                                                      |
+| `logs --job [I...]` | Follow the output of the jobs run by the given slots (default: all running slots), job after job.                                                                                |
+| `purge`             | `down`, then delete the volumes of the slots (their Docker data and work directories).                                                                                           |
+| `purge --cache`     | `purge`, then empty the shared image cache. Refused while slots of another repository are running.                                                                               |
 
 `ghr` can be called through a symlink (`ln -s "$PWD/ghr" ~/bin/ghr`);
 its files (`config`, `run/`, `cache/`) stay in the clone.
@@ -233,13 +233,22 @@ registries (`ghcr.io`, `mirror.gcr.io`...) are only cached by the slots.
 ## Logs
 
 ```
-./ghr -r owner/repo logs 1          # the runner of slot 1
-./ghr -r owner/repo logs --job 1    # the output of its steps, live
+./ghr -r owner/repo logs             # the runners of every slot
+./ghr -r owner/repo logs --job       # the output of their jobs, live
+./ghr -r owner/repo logs --job 2 3   # only slots 2 and 3
 ```
 
-`logs --job` reads what the runner writes before uploading it to GitHub,
-in 4 KiB blocks: a quiet step appears with some delay. The complete logs
-are on GitHub, as usual: `gh run view --log -R owner/repo`.
+Each line is prefixed with its slot (`[slot 2] ...`); `logs` hides the
+runner's banner and blank lines. `logs --job` announces each job
+(`=== job started ===`, `=== runner exited ===`) and says when a slot is
+waiting for one. Ctrl-C stops everything it started, in the containers
+too.
+
+`logs --job` reads the job log that the runner writes before uploading it
+to GitHub, in 4 KiB blocks: a quiet step appears with some delay, and the
+last lines of a job may be missing when its container goes away first.
+The complete logs are on GitHub, as usual:
+`gh run view --log -R owner/repo`.
 
 ## Security
 

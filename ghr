@@ -37,13 +37,13 @@ Usage: ghr [-r owner/repo] <command>
 The repository is taken from -r, else \$GHR_REPO, else REPO in config,
 else the "origin" remote of the current Git repository.
 
-  up [N]          start slots 1..N (default 1)
-  down [I...]     stop the given slots (default: all)
-  status          local slots and runners registered on GitHub
-  logs [I]        follow the log of slot I (default 1)
-  logs --job [I]  follow the output of the jobs run by slot I
-  purge           down, then remove the slots' volumes
-  purge --cache   also empty the shared image cache ($CACHE_DIR)
+  up [N]             start slots 1..N (default 1)
+  down [I...]        stop the given slots (default: all)
+  status             local slots and runners registered on GitHub
+  logs [I...]        follow the runner logs of the slots (default: all)
+  logs --job [I...]  follow the output of the jobs run by the slots
+  purge              down, then remove the slots' volumes
+  purge --cache      also empty the shared image cache ($CACHE_DIR)
 EOF
 }
 
@@ -200,17 +200,27 @@ loop() {
     done
 }
 
-# The runner writes the output of the steps in _diag/pages, in 4 KiB blocks,
-# before uploading it: print what is appended to these files. The container
-# is replaced after every job, so wait for the next one.
+# The runner writes the job log in _diag/pages, in 4 KiB blocks, before
+# uploading it: print what is appended to it. Each step also gets a file of
+# its own there, with the same lines: only the job's is read, the one named
+# after the job record, whose id is a version 5 UUID (random version 4 ones
+# for the steps). The container is replaced after every job, so wait for the
+# next one.
 follow_job() {
-    local i=${1:-1} runner=$BASE-${1:-1}
+    local i=$1 runner=$BASE-$1
+    # The follower stops when its stdin closes, i.e. when the docker exec
+    # client dies: killing the client alone leaves the process running in the
+    # container. A sleeping coprocess keeps stdin open meanwhile.
     # shellcheck disable=SC2016
     local follower='
+        pages=/actions-runner/_diag/pages
         declare -A off
+        busy=
+        echo "(waiting for a job)"
         while :; do
-            for f in $(cd /actions-runner/_diag/pages 2>/dev/null && ls -tr); do
-                f=/actions-runner/_diag/pages/$f
+            for f in "$pages"/*_????????-????-5???-*.log; do
+                [ -e "$f" ] || continue
+                [ -n "$busy" ] || { echo "=== job started ==="; busy=1; }
                 s=$(stat -c %s "$f" 2>/dev/null) || continue
                 o=${off[$f]:-0}
                 if [ "$s" -gt "$o" ]; then
@@ -218,16 +228,67 @@ follow_job() {
                     off[$f]=$s
                 fi
             done
-            sleep 1
+            read -r -t 1 _ || [ $? -gt 128 ] || exit 0
         done'
-    alive "$i" || die "slot $i is not running"
+    local id
     while alive "$i"; do
-        if running "$runner"; then
-            docker exec "$runner" bash -c "$follower" 2>/dev/null || true
-            echo "--- runner of slot $i exited ---"
+        if id=$(docker inspect -f '{{.Id}}' "$runner" 2>/dev/null); then
+            coproc KEEPER { exec sleep infinity; }
+            docker exec -i "$id" bash -c "$follower" <&"${KEEPER[0]}" 2>/dev/null || true
+            kill "$KEEPER_PID" 2>/dev/null || true
+            wait "$KEEPER_PID" 2>/dev/null || true
+            printf '\n=== runner exited ===\n'
         fi
         sleep 2
-    done | sed -u -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //'
+    done | sed -u -E 's/^\xEF\xBB\xBF//; s/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //'
+}
+
+# Without slot numbers, follow every running slot, each line prefixed with
+# its slot.
+logs() {
+    local job='' list i
+    if [ "${1:-}" = --job ]; then
+        job=1
+        shift
+    fi
+    list=${*:-$(slots)}
+    [ -n "$list" ] || die "no slot running for $REPO; read a stopped slot with: logs I"
+    for i in $list; do
+        [[ $i =~ ^[0-9]+$ ]] || die "invalid slot: $i"
+        if [ -n "$job" ]; then
+            alive "$i" || die "slot $i is not running"
+        else
+            [ -f "$STATE/$BASE-$i.log" ] || die "no log for slot $i"
+        fi
+    done
+    # Each follower runs in a session of its own, which the trap kills whole
+    # (docker exec, tail...), and nothing else. Job control (set -m) would do
+    # the same but take the terminal from the caller ("ghr logs | less").
+    trap 'trap - INT TERM EXIT; stop_followers' INT TERM EXIT
+    for i in $list; do
+        setsid "$DIR/ghr" -r "$REPO" _follow "$i" "$job" &
+        FOLLOWERS+=("$!")
+    done
+    wait
+}
+
+follow_slot() {
+    local i=$1 job=${2:-}
+    if [ -n "$job" ]; then
+        follow_job "$i"
+    else
+        tail -n 40 -F "$STATE/$BASE-$i.log" 2>/dev/null \
+            | grep --line-buffered -vE '^[[:space:]]*$|^\||^-{20}'
+    fi | sed -u "s/^/[slot $i] /"
+}
+
+FOLLOWERS=()
+# shellcheck disable=SC2329 # called by the trap in logs
+stop_followers() {
+    local pgid
+    for pgid in "${FOLLOWERS[@]}"; do
+        kill -- "-$pgid" 2>/dev/null || true
+    done
 }
 
 # Runners are not deregistered when their container stops (a registration
@@ -325,14 +386,9 @@ case $cmd in
     up) up "$@" ;;
     down) down "$@" ;;
     status) status ;;
-    logs)
-        if [ "${1:-}" = --job ]; then
-            follow_job "${2:-1}"
-        else
-            tail -F "$STATE/$BASE-${1:-1}.log"
-        fi
-        ;;
+    logs) logs "$@" ;;
     purge) purge "$@" ;;
     _loop) loop "$1" ;;
+    _follow) follow_slot "$@" ;;
     *) usage >&2; exit 1 ;;
 esac; exit
