@@ -7,13 +7,23 @@ DIR=$(dirname "$(readlink -f "$0")")
 [ -f "$DIR/config" ] && . "$DIR/config"
 
 REPO=${GHR_REPO:-${REPO:-}}
+PACKAGES=${PACKAGES:-}
 LABELS=${LABELS:-ghr}
 BASE_IMAGE=${BASE_IMAGE:-myoung34/github-runner:ubuntu-noble}
 IMAGE=${IMAGE:-ghr-runner}
 DIND_IMAGE=${DIND_IMAGE:-docker:dind}
 RUNNER_VAR=${RUNNER_VAR-CI_RUNNER}
 NAME_PREFIX=${NAME_PREFIX:-$(hostname -s)}
+MIRROR=${MIRROR-1}
+MIRROR_IMAGE=${MIRROR_IMAGE:-registry:3}
+MIRROR_TTL=${MIRROR_TTL:-720h}
+CACHE_DIR=${CACHE_DIR:-$DIR/cache}
 STATE=$DIR/run
+
+# Shared by the slots of every repository; slot names always end with a
+# slot number or "-dind".
+NETWORK=ghr
+MIRROR_NAME=ghr-mirror
 
 die() { echo "ghr: $*" >&2; exit 1; }
 log() { echo "[$(date '+%F %T')] $*"; }
@@ -22,11 +32,16 @@ usage() {
     cat <<EOF
 Usage: ghr [-r owner/repo] <command>
 
-  up [N]       start slots 1..N (default 1)
-  down [I...]  stop the given slots (default: all)
-  status       local slots and runners registered on GitHub
-  logs [I]     follow the log of slot I (default 1)
-  purge        down, then remove the volumes (image cache, work dirs)
+The repository is taken from -r, else \$GHR_REPO, else REPO in config,
+else the "origin" remote of the current Git repository.
+
+  up [N]          start slots 1..N (default 1)
+  down [I...]     stop the given slots (default: all)
+  status          local slots and runners registered on GitHub
+  logs [I]        follow the log of slot I (default 1)
+  logs --job [I]  follow the output of the jobs run by slot I
+  purge           down, then remove the slots' volumes
+  purge --cache   also empty the shared image cache ($CACHE_DIR)
 EOF
 }
 
@@ -43,7 +58,23 @@ cmd=${1:-help}
 [ $# -gt 0 ] && shift
 case $cmd in help|-h|--help) usage; exit 0 ;; esac
 
-[ -n "$REPO" ] || die "no repository: set REPO in $DIR/config or use -r owner/repo"
+repo_from_git() {
+    local url
+    url=$(git remote get-url origin 2>/dev/null) || return 1
+    url=${url%/}
+    url=${url%.git}
+    case $url in
+        git@github.com:*) echo "${url#git@github.com:}" ;;
+        https://github.com/* | ssh://git@github.com/*) echo "${url#*github.com/}" ;;
+        *) return 1 ;;
+    esac
+}
+
+if [ -z "$REPO" ] && [ "$cmd" != _loop ]; then
+    REPO=$(repo_from_git) || die "no repository: use -r owner/repo, GHR_REPO, or run ghr in a clone of a GitHub repository"
+    echo "ghr: $REPO (git remote origin)" >&2
+fi
+[[ $REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "invalid repository: $REPO (expected owner/repo)"
 command -v gh >/dev/null || die "gh is required"
 SLUG=$(echo "${REPO##*/}" | tr -c 'a-zA-Z0-9_.\n-' '-')
 BASE=ghr-$SLUG
@@ -51,6 +82,8 @@ GH_PREFIX=$NAME_PREFIX-$SLUG-
 mkdir -p "$STATE"
 
 pidfile() { echo "$STATE/$BASE-$1.pid"; }
+
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 
 alive() {
     local f
@@ -67,11 +100,34 @@ slots() {
     done | sort -n
 }
 
+# Slots of any repository.
+any_dind() { [ -n "$(docker ps -q --filter 'name=^ghr-.*-dind$')" ]; }
+
+# Pull-through cache of Docker Hub: images pulled by one slot are not
+# downloaded again by the others, nor after "purge".
+start_mirror() {
+    docker network inspect "$NETWORK" >/dev/null 2>&1 \
+        || docker network create "$NETWORK" >/dev/null
+    [ -n "$MIRROR" ] || return 0
+    running "$MIRROR_NAME" && return
+    docker rm -f "$MIRROR_NAME" >/dev/null 2>&1 || true
+    mkdir -p "$CACHE_DIR/registry"
+    docker run -d --name "$MIRROR_NAME" --network "$NETWORK" --restart unless-stopped \
+        -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
+        -e REGISTRY_PROXY_TTL="$MIRROR_TTL" \
+        -e REGISTRY_LOG_LEVEL=info \
+        -v "$CACHE_DIR/registry:/var/lib/registry" \
+        "$MIRROR_IMAGE" >/dev/null
+}
+
+stop_mirror() {
+    any_dind && return
+    docker rm -f "$MIRROR_NAME" >/dev/null 2>&1 || true
+}
+
 start_dind() {
     local i=$1 dind=$BASE-$1-dind
-    if [ "$(docker inspect -f '{{.State.Running}}' "$dind" 2>/dev/null)" = true ]; then
-        return
-    fi
+    running "$dind" && return
     docker rm -f "$dind" >/dev/null 2>&1 || true
 
     # Job containers (`container:`, services, docker actions) are created by
@@ -83,13 +139,14 @@ start_dind() {
 
     # The dind entrypoint would also listen on an unauthenticated TCP port.
     docker run -d --name "$dind" --privileged --restart unless-stopped \
-        --init --entrypoint dind \
+        --network "$NETWORK" --init --entrypoint dind \
         -v "$BASE-$i-docker:/var/lib/docker" \
         -v "$BASE-$i-work:/runner" \
         -v "$BASE-$i-externals:/actions-runner/externals" \
         -v "$BASE-$i-sock:/ghr" \
         "$DIND_IMAGE" \
         dockerd --host=unix:///var/run/docker.sock --host=unix:///ghr/docker.sock \
+        ${MIRROR:+--registry-mirror=http://$MIRROR_NAME:5000} \
         >/dev/null
 
     local n=0
@@ -133,6 +190,36 @@ loop() {
     done
 }
 
+# The runner writes the output of the steps in _diag/pages, in 4 KiB blocks,
+# before uploading it: print what is appended to these files. The container
+# is replaced after every job, so wait for the next one.
+follow_job() {
+    local i=${1:-1} runner=$BASE-${1:-1}
+    # shellcheck disable=SC2016
+    local follower='
+        declare -A off
+        while :; do
+            for f in $(cd /actions-runner/_diag/pages 2>/dev/null && ls -tr); do
+                f=/actions-runner/_diag/pages/$f
+                s=$(stat -c %s "$f" 2>/dev/null) || continue
+                o=${off[$f]:-0}
+                if [ "$s" -gt "$o" ]; then
+                    tail -c +$((o + 1)) "$f" | head -c $((s - o))
+                    off[$f]=$s
+                fi
+            done
+            sleep 1
+        done'
+    alive "$i" || die "slot $i is not running"
+    while alive "$i"; do
+        if running "$runner"; then
+            docker exec "$runner" bash -c "$follower" 2>/dev/null || true
+            echo "--- runner of slot $i exited ---"
+        fi
+        sleep 2
+    done | sed -u -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //'
+}
+
 # Runners are not deregistered when their container stops (a registration
 # token cannot remove them): delete them through the API. Without a prefix,
 # only the offline runners of this host are removed.
@@ -147,8 +234,10 @@ remove_runners() {
 up() {
     local n=${1:-1} i
     [[ $n =~ ^[1-9][0-9]*$ ]] || die "invalid number of slots: $n"
-    docker build -q --pull --build-arg BASE_IMAGE="$BASE_IMAGE" -t "$IMAGE" "$DIR" >/dev/null
+    docker build -q --pull --build-arg BASE_IMAGE="$BASE_IMAGE" \
+        --build-arg PACKAGES="$PACKAGES" -t "$IMAGE" "$DIR" >/dev/null
     docker pull -q "$DIND_IMAGE" >/dev/null
+    start_mirror
     for ((i = 1; i <= n; i++)); do
         if alive "$i"; then
             echo "slot $i: already running"
@@ -186,6 +275,20 @@ down() {
             && echo "$REPO: $RUNNER_VAR removed, jobs go back to GitHub-hosted runners"
     fi
     remove_runners
+    stop_mirror
+}
+
+purge() {
+    down
+    docker volume ls -q --filter "name=^$BASE-" | xargs -r docker volume rm
+    [ "${1:-}" = --cache ] || return 0
+    any_dind && die "slots of other repositories are running: cache kept"
+    stop_mirror
+    # Written by the registry as root.
+    if [ -d "$CACHE_DIR/registry" ]; then
+        docker run --rm -v "$CACHE_DIR:/cache" --entrypoint rm "$MIRROR_IMAGE" -rf /cache/registry
+        echo "image cache emptied"
+    fi
 }
 
 status() {
@@ -201,17 +304,25 @@ status() {
     if [ -n "$RUNNER_VAR" ]; then
         echo "$RUNNER_VAR: $(gh variable get "$RUNNER_VAR" --repo "$REPO" 2>/dev/null || echo '(unset)')"
     fi
+    if running "$MIRROR_NAME"; then
+        echo "Image cache: $(du -sh "$CACHE_DIR/registry" 2>/dev/null | cut -f1) in $CACHE_DIR"
+    fi
 }
 
+# "; exit" is parsed with the case: bash never reads past it, even if this
+# file is replaced while a slot loop is running.
 case $cmd in
     up) up "$@" ;;
     down) down "$@" ;;
     status) status ;;
-    logs) tail -F "$STATE/$BASE-${1:-1}.log" ;;
-    purge)
-        down
-        docker volume ls -q --filter "name=^$BASE-" | xargs -r docker volume rm
+    logs)
+        if [ "${1:-}" = --job ]; then
+            follow_job "${2:-1}"
+        else
+            tail -F "$STATE/$BASE-${1:-1}.log"
+        fi
         ;;
+    purge) purge "$@" ;;
     _loop) loop "$1" ;;
     *) usage >&2; exit 1 ;;
-esac
+esac; exit

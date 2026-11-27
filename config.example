@@ -1,8 +1,10 @@
 # Copy to "config" (sourced by ghr). Every value can be overridden by the
-# environment; the repository also by "ghr -r owner/repo".
+# environment.
 
-# Repository the runners register on (you must be admin of it).
-REPO=linagora/perl-Web-Session
+# Repository the runners register on, when neither "-r owner/repo" nor
+# GHR_REPO is given; without it, ghr uses the "origin" remote of the
+# current directory.
+#REPO=owner/repo
 
 # Extra runner labels, comma separated (self-hosted, Linux and X64 are
 # always added by GitHub).
@@ -12,7 +14,17 @@ REPO=linagora/perl-Web-Session
 # "ghr down". Empty to leave the repository variables alone.
 #RUNNER_VAR=CI_RUNNER
 
+# Extra Ubuntu packages for the runner image, space separated: tools that
+# GitHub-hosted runners provide and your workflows expect (maven...).
+#PACKAGES=
+
+# Pull-through cache of Docker Hub shared by all slots; empty to disable.
+#MIRROR=1
+#MIRROR_TTL=720h
+#CACHE_DIR=<this directory>/cache
+
 #BASE_IMAGE=myoung34/github-runner:ubuntu-noble
 #IMAGE=ghr-runner
 #DIND_IMAGE=docker:dind
+#MIRROR_IMAGE=registry:3
 #NAME_PREFIX=$(hostname -s)
