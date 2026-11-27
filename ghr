@@ -8,6 +8,7 @@ DIR=$(dirname "$(readlink -f "$0")")
 
 REPO=${GHR_REPO:-${REPO:-}}
 PACKAGES=${PACKAGES:-}
+APT_PROXY=${APT_PROXY:-}
 LABELS=${LABELS:-ghr}
 BASE_IMAGE=${BASE_IMAGE:-myoung34/github-runner:ubuntu-noble}
 IMAGE=${IMAGE:-ghr-runner}
@@ -143,8 +144,10 @@ start_dind() {
     # Left alone, the inner daemon picks its subnets among those of the host
     # daemon and keeps them in its volume: once they overlap the network of
     # the dind container, its gateway is local and the slot is offline.
+    # The runner shares its /etc/hosts: host.docker.internal is the host.
     docker run -d --name "$dind" --privileged --restart unless-stopped \
         --network "$NETWORK" --init --entrypoint dind \
+        --add-host=host.docker.internal:host-gateway \
         -v "$BASE-$i-docker:/var/lib/docker" \
         -v "$BASE-$i-work:/home/runner/work" \
         -v "$BASE-$i-externals:/actions-runner/externals" \
@@ -305,8 +308,10 @@ remove_runners() {
 up() {
     local n=${1:-1} i
     [[ $n =~ ^[1-9][0-9]*$ ]] || die "invalid number of slots: $n"
+    # host.docker.internal: the host, e.g. for APT_PROXY.
     docker build -q --pull --build-arg BASE_IMAGE="$BASE_IMAGE" \
-        --build-arg PACKAGES="$PACKAGES" -t "$IMAGE" "$DIR" >/dev/null
+        --build-arg PACKAGES="$PACKAGES" --build-arg APT_PROXY="$APT_PROXY" \
+        --add-host=host.docker.internal:host-gateway -t "$IMAGE" "$DIR" >/dev/null
     docker pull -q "$DIND_IMAGE" >/dev/null
     start_mirror
     for ((i = 1; i <= n; i++)); do

@@ -18,6 +18,11 @@
 # GitHub-hosted runners provide and your workflows expect (maven...).
 #PACKAGES=
 
+# Apt cache used to build the runner image and by the jobs' apt-get, e.g.
+# the apt-cacher-ng of this machine (host.docker.internal is the host).
+# Only http:// sources go through it.
+#APT_PROXY=http://host.docker.internal:3142
+
 # Pull-through cache of Docker Hub shared by all slots; empty to disable.
 #MIRROR=1
 #MIRROR_TTL=720h

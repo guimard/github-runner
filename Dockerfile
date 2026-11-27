@@ -1,6 +1,12 @@
 ARG BASE_IMAGE=myoung34/github-runner:ubuntu-noble
 FROM ${BASE_IMAGE}
 ARG PACKAGES=
+ARG APT_PROXY=
+# Optional apt cache (apt-cacher-ng...), for the build and the jobs. Only
+# http:// sources go through it: https:// ones are fetched directly.
+RUN if [ -n "$APT_PROXY" ]; then \
+        echo "Acquire::http::Proxy \"$APT_PROXY\";" >/etc/apt/apt.conf.d/01ghr-proxy; \
+    else rm -f /etc/apt/apt.conf.d/01ghr-proxy; fi
 # Workflows written for GitHub-hosted runners call sudo.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends sudo ${PACKAGES} \

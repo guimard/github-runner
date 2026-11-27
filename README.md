@@ -149,6 +149,7 @@ Every value can also be set in the environment.
 | `LABELS`       | `ghr`                                 | Extra runner labels, comma separated. GitHub always adds `self-hosted`, `Linux` and `X64`.                              |
 | `RUNNER_VAR`   | `CI_RUNNER`                           | Repository variable set to `$LABELS` while slots are up. Empty: leave the repository variables alone.                   |
 | `PACKAGES`     | (none)                                | Ubuntu packages added to the runner image, space separated, e.g. `maven`.                                               |
+| `APT_PROXY`    | (none)                                | Apt cache for the image build and the jobs' `apt-get`, e.g. `http://host.docker.internal:3142`: see [Image cache](#image-cache). |
 | `MIRROR`       | `1`                                   | Shared Docker Hub cache; empty to disable.                                                                              |
 | `MIRROR_TTL`   | `720h`                                | How long the cache keeps an image after pulling it.                                                                     |
 | `CACHE_DIR`    | `cache/` in the clone                 | Where the shared cache is stored.                                                                                       |
@@ -229,6 +230,23 @@ Images are cached at two levels:
 
 Only Docker Hub images go through the mirror; images from other
 registries (`ghcr.io`, `mirror.gcr.io`...) are only cached by the slots.
+
+Packages can go through an apt cache of your own, such as an
+[apt-cacher-ng] on this machine: set `APT_PROXY` in `config`, then run
+`up` again (the image is rebuilt with it).
+
+```sh
+APT_PROXY=http://host.docker.internal:3142
+```
+
+`host.docker.internal` is the host, seen from the image build and from
+the slots. The proxy is used to build the runner image and by the
+`apt-get` of the jobs, for the `http://` sources only (Ubuntu's are):
+`https://` sources are fetched directly. It is not used by `container:`
+jobs, services nor `docker build` in the jobs. When `APT_PROXY` is set
+and the cache is down, `apt-get` fails.
+
+[apt-cacher-ng]: https://www.unix-ag.uni-kl.de/~bloch/acng/
 
 ## Logs
 
