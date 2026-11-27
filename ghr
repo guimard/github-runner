@@ -141,7 +141,7 @@ start_dind() {
     docker run -d --name "$dind" --privileged --restart unless-stopped \
         --network "$NETWORK" --init --entrypoint dind \
         -v "$BASE-$i-docker:/var/lib/docker" \
-        -v "$BASE-$i-work:/runner" \
+        -v "$BASE-$i-work:/home/runner/work" \
         -v "$BASE-$i-externals:/actions-runner/externals" \
         -v "$BASE-$i-sock:/ghr" \
         "$DIND_IMAGE" \
@@ -158,7 +158,10 @@ start_dind() {
 }
 
 # Each job gets a fresh runner container (--rm + EPHEMERAL), so nothing
-# installed by a job leaks into the next one. The registration token is
+# installed by a job leaks into the next one. HOME and the work dir are those
+# of GitHub-hosted runners: actions/cache stores the paths outside the
+# workspace relative to it (~/.m2 is ../../../.m2), so a cache saved on one
+# side is only restored at the right place on the other with this layout. The registration token is
 # fetched here, on the host: the container never sees the gh credentials,
 # which any job could otherwise read through the Docker API.
 loop() {
@@ -180,9 +183,10 @@ loop() {
             -e EPHEMERAL=1 \
             -e DISABLE_AUTO_UPDATE=1 \
             -e DISABLE_AUTOMATIC_DEREGISTRATION=true \
-            -e RUNNER_WORKDIR=/runner/work \
+            -e RUNNER_WORKDIR=/home/runner/work \
+            -e HOME=/home/runner \
             -e DOCKER_HOST=unix:///ghr/docker.sock \
-            -v "$BASE-$i-work:/runner" \
+            -v "$BASE-$i-work:/home/runner/work" \
             -v "$BASE-$i-sock:/ghr" \
             "$IMAGE" || true
         log "slot $i: runner exited"

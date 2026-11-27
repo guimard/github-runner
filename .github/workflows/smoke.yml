@@ -14,6 +14,10 @@ jobs:
           - 6379:6379
     steps:
       - uses: actions/checkout@v7
+      - name: Same layout as GitHub-hosted runners
+        run: |
+          test "$HOME" = /home/runner
+          test "$GITHUB_WORKSPACE" = "$HOME/work/${GITHUB_REPOSITORY#*/}/${GITHUB_REPOSITORY#*/}"
       - run: sudo apt-get update && sudo apt-get install -y redis-tools
       - run: redis-cli -h 127.0.0.1 ping
 
