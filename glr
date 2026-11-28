@@ -413,13 +413,18 @@ up() {
         esac
         return
     fi
+    echo "pulling $GL_RUNNER_IMAGE and $DIND_IMAGE"
     docker pull -q "$GL_RUNNER_IMAGE" >/dev/null
     docker pull -q "$DIND_IMAGE" >/dev/null
+    [ -z "$MIRROR" ] || running "$MIRROR_NAME" || echo "starting the Docker Hub cache ($MIRROR_NAME)"
     start_mirror
+    running "$DIND" || echo "starting the Docker daemon ($DIND)"
     start_dind
     ip=$(host_ip)
+    echo "checking the runner on $GL_HOST"
     register
     write_config "$n" "$ip"
+    echo "starting gitlab-runner ($RUNNER)"
     # On the ghr network, not in the namespace of the daemon: dind restarted
     # (dockerd OOM-killed, docker restart) would leave it running with a
     # loopback only, never reaching GitLab again. It only uses the socket.
