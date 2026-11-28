@@ -1,5 +1,5 @@
-# Copy to "config" (sourced by ghr). Every value can be overridden by the
-# environment.
+# Copy to "config" (sourced by ghr and glr). Every value can be overridden
+# by the environment.
 
 # Repository the runners register on, when neither "-r owner/repo" nor
 # GHR_REPO is given; without it, ghr uses the "origin" remote of the
@@ -23,7 +23,8 @@
 # Only http:// sources go through it.
 #APT_PROXY=http://host.docker.internal:3142
 
-# Pull-through cache of Docker Hub shared by all slots; empty to disable.
+# Pull-through cache of Docker Hub shared by all slots, of ghr and glr;
+# empty to disable.
 #MIRROR=1
 #MIRROR_TTL=720h
 #CACHE_DIR=<this directory>/cache
@@ -37,3 +38,35 @@
 #DIND_POOL=10.233.0.0/16
 #MIRROR_IMAGE=registry:3
 #NAME_PREFIX=$(hostname -s)
+
+# GitLab (glr). MIRROR, MIRROR_TTL, MIRROR_IMAGE, CACHE_DIR, DIND_IMAGE,
+# DIND_BIP, DIND_POOL and NAME_PREFIX above apply to glr too.
+
+# Caps of the whole runner (jobs, services, nested daemons), set on its dind
+# container whatever the number of jobs: CPUs as "docker --cpus" (fractions
+# allowed), memory as "docker --memory" (swap is off: a job over budget is
+# OOM-killed). Empty: no cap. "glr up" on a running runner raises or lowers
+# them live; removing a cap needs "glr down" then "glr up".
+#GLR_CPUS=
+#GLR_MEMORY=
+
+# Project and host of the runner, when neither "-p group/project" nor
+# GLR_PROJECT, "-H host" nor GLR_HOST are given; without them, glr uses the
+# "origin" remote of the current directory, else gitlab.com. Set GL_HOST
+# along with GL_PROJECT: in a clone of another instance, the host would
+# come from its remote.
+#GL_PROJECT=group/subgroup/project
+#GL_HOST=gitlab.com
+
+# Runner tags, comma separated. The runner also takes untagged jobs, when
+# it is free before the shared runners; jobs with one of these tags only
+# run on it. Empty: untagged jobs only.
+#GLR_TAGS=glr
+
+#GL_RUNNER_IMAGE=gitlab/gitlab-runner:latest
+# Image of the jobs that do not set "image:".
+#GL_DEFAULT_IMAGE=ubuntu:24.04
+# Privileged job containers: set true only for "services: docker:dind". A
+# privileged job in the privileged dind daemon sees the devices of the
+# host: whoever can push a branch is root on this machine.
+#GL_PRIVILEGED=false

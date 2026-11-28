@@ -1,0 +1,648 @@
+#!/bin/bash
+# Extra GitLab runner for a project, next to its shared runners, with a
+# Docker-in-Docker daemon of its own. Usage: see "glr help".
+set -euo pipefail
+
+DIR=$(dirname "$(readlink -f "$0")")
+[ -f "$DIR/config" ] && . "$DIR/config"
+
+GL_PROJECT=${GLR_PROJECT:-${GL_PROJECT:-}}
+GL_HOST=${GLR_HOST:-${GL_HOST:-}}
+GLR_TAGS=${GLR_TAGS-glr}
+GL_RUNNER_IMAGE=${GL_RUNNER_IMAGE:-gitlab/gitlab-runner:latest}
+GL_DEFAULT_IMAGE=${GL_DEFAULT_IMAGE:-ubuntu:24.04}
+GL_PRIVILEGED=${GL_PRIVILEGED:-false}
+DIND_IMAGE=${DIND_IMAGE:-docker:dind}
+DIND_BIP=${DIND_BIP:-10.233.0.1/24}
+DIND_POOL=${DIND_POOL:-10.233.0.0/16}
+GLR_CPUS=${GLR_CPUS:-}
+GLR_MEMORY=${GLR_MEMORY:-}
+NAME_PREFIX=${NAME_PREFIX:-$(hostname -s)}
+MIRROR=${MIRROR-1}
+MIRROR_IMAGE=${MIRROR_IMAGE:-registry:3}
+MIRROR_TTL=${MIRROR_TTL:-720h}
+CACHE_DIR=${CACHE_DIR:-$DIR/cache}
+STATE=$DIR/run
+
+# Shared with ghr: one Docker Hub cache for both.
+NETWORK=ghr
+MIRROR_NAME=ghr-mirror
+
+die() { echo "glr: $*" >&2; exit 1; }
+
+[[ -z $GLR_CPUS || $GLR_CPUS =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] \
+    || die "invalid GLR_CPUS: $GLR_CPUS (e.g. 8 or 1.5)"
+[[ -z $GLR_MEMORY || $GLR_MEMORY =~ ^[0-9]+[bkmgBKMG]?$ ]] \
+    || die "invalid GLR_MEMORY: $GLR_MEMORY (e.g. 12g)"
+
+usage() {
+    cat <<EOF
+Usage: glr [-p group/project] [-H host] <command>
+
+The project is taken from -p, else \$GLR_PROJECT, else GL_PROJECT in
+config, else the "origin" remote of the current Git repository; the host
+from -H, else \$GLR_HOST, else GL_HOST in config, else that remote, else
+gitlab.com.
+
+  up [N]         start a runner taking up to N jobs at a time (default 1)
+                 besides the shared runners; on a running one, change N
+  down           stop taking jobs, wait for the running ones, delete the runner
+  down -f        the same without waiting: running jobs fail
+  status         local containers, the runner on GitLab and its jobs
+  logs           follow the runner log
+  logs --job     follow the output of the jobs it runs
+  purge          down -f, then remove the volumes
+  purge --cache  also empty the shared image cache ($CACHE_DIR)
+EOF
+}
+
+while getopts p:H:h opt; do
+    case $opt in
+        p) GL_PROJECT=$OPTARG ;;
+        H) GL_HOST=$OPTARG ;;
+        h) usage; exit 0 ;;
+        *) usage >&2; exit 1 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+case $cmd in help|-h|--help) usage; exit 0 ;; esac
+
+# "host path" of the origin remote: git@host:path, ssh://git@host[:port]/path
+# or https://host/path. The SSH port is not the one of the web server.
+remote_from_git() {
+    local url host path
+    url=$(git remote get-url origin 2>/dev/null) || return 1
+    url=${url%/}
+    url=${url%.git}
+    case $url in
+        ssh://*)
+            url=${url#ssh://}
+            host=${url%%/*}
+            host=${host##*@}
+            host=${host%:*}
+            path=${url#*/} ;;
+        https://* | http://*)
+            url=${url#*://}
+            host=${url%%/*}
+            host=${host##*@}
+            path=${url#*/} ;;
+        *://*) return 1 ;;
+        *:*)
+            host=${url%%:*}
+            host=${host##*@}
+            path=${url#*:} ;;
+        *) return 1 ;;
+    esac
+    path=${path#/}
+    [ -n "$host" ] && [ -n "$path" ] || return 1
+    echo "$host $path"
+}
+
+if [ -z "$GL_PROJECT" ] || [ -z "$GL_HOST" ]; then
+    remote=$(remote_from_git) || remote=
+    rhost=${remote%% *}
+    if [ -z "$GL_PROJECT" ]; then
+        [ -n "$remote" ] || die "no project: use -p group/project, GLR_PROJECT, or run glr in a clone of a GitLab project"
+        [ "$rhost" != github.com ] || die "origin is on github.com: use ghr, or -p group/project"
+        GL_PROJECT=${remote#* }
+    fi
+    if [ -z "$GL_HOST" ]; then
+        case $rhost in
+            '' | github.com) GL_HOST=gitlab.com ;;
+            *) GL_HOST=$rhost ;;
+        esac
+    fi
+    [ -z "$remote" ] || echo "glr: $GL_PROJECT on $GL_HOST (git remote origin)" >&2
+fi
+[[ $GL_PROJECT =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$ ]] || die "invalid project: $GL_PROJECT (expected group/project)"
+[[ $GL_HOST =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "invalid host: $GL_HOST"
+case $GL_PRIVILEGED in true|false) ;; *) die "GL_PRIVILEGED must be true or false" ;; esac
+command -v glab >/dev/null || die "glab is required"
+command -v jq >/dev/null || die "jq is required"
+SLUG=$(echo "$GL_PROJECT" | tr 'A-Z/' 'a-z-' | tr -c 'a-z0-9_.\n-' '-')
+BASE=glr-$SLUG
+DIND=$BASE-dind
+RUNNER=$BASE
+CONF=$STATE/$BASE
+URL=https://$GL_HOST
+mkdir -p "$STATE"
+
+gl() { glab api --hostname "$GL_HOST" "$@"; }
+
+# GET $1: the answer in $JSON, the error of glab in $ERR.
+JSON='' ERR='' RUNNER_STATE=''
+gl_get() {
+    local f rc=0
+    f=$(mktemp)
+    JSON=$(gl "$1" 2>"$f") || rc=$?
+    ERR=$(<"$f")
+    rm -f "$f"
+    return $rc
+}
+
+njobs() { if [ "$1" = 1 ]; then echo "1 job"; else echo "$1 jobs"; fi; }
+
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+
+# "down" sets the restart policy of the runner to "no" before stopping it:
+# a runner running with it is waiting for its jobs to end.
+draining() {
+    running "$RUNNER" \
+        && [ "$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$RUNNER")" = no ]
+}
+
+# Runners of ghr and glr, which share the mirror.
+any_dind() { [ -n "$(docker ps -q --filter 'name=^(ghr|glr)-.*-dind$')" ]; }
+
+# Pull-through cache of Docker Hub, shared with ghr: images pulled by one
+# daemon are not downloaded again by the others, nor after "purge".
+start_mirror() {
+    docker network inspect "$NETWORK" >/dev/null 2>&1 \
+        || docker network create "$NETWORK" >/dev/null
+    [ -n "$MIRROR" ] || return 0
+    running "$MIRROR_NAME" && return
+    docker rm -f "$MIRROR_NAME" >/dev/null 2>&1 || true
+    mkdir -p "$CACHE_DIR/registry"
+    docker run -d --name "$MIRROR_NAME" --network "$NETWORK" --restart unless-stopped \
+        -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
+        -e REGISTRY_PROXY_TTL="$MIRROR_TTL" \
+        -e REGISTRY_LOG_LEVEL=info \
+        -v "$CACHE_DIR/registry:/var/lib/registry" \
+        "$MIRROR_IMAGE" >/dev/null
+}
+
+stop_mirror() {
+    any_dind && return
+    docker rm -f "$MIRROR_NAME" >/dev/null 2>&1 || true
+}
+
+# The token is only given when the runner is created: config.toml is the
+# state of glr too. gitlab-runner rewrites it as root when it renews the
+# token, so it may not be readable from the host.
+conf() {
+    local f=$CONF/config.toml
+    if [ -r "$f" ]; then
+        cat "$f"
+    elif [ -e "$f" ]; then
+        docker run --rm -v "$CONF:/c:ro" --entrypoint cat "$GL_RUNNER_IMAGE" /c/config.toml
+    fi
+}
+
+# Value of the first "key = value" line of $2.
+toml() { sed -n -E "/^[[:space:]]*$1 = /{s/^[^=]*= \"?([^\"]*)\"?\$/\1/p;q}" <<<"$2"; }
+
+load_conf() {
+    local c url
+    c=$(conf)
+    RUNNER_ID=$(toml id "$c")
+    TOKEN=$(toml token "$c")
+    OBTAINED=$(toml token_obtained_at "$c")
+    EXPIRES=$(toml token_expires_at "$c")
+    CONCURRENT=$(toml concurrent "$c")
+    url=$(toml url "$c")
+    [ -z "$url" ] || [ "$url" = "$URL" ] \
+        || die "$CONF/config.toml is a runner of $url: use -H ${url#https://}"
+}
+
+project_id() {
+    local id
+    id=$(gl "projects/${GL_PROJECT//\//%2F}" | jq -r .id) && [[ $id =~ ^[0-9]+$ ]] \
+        || die "cannot read $GL_PROJECT on $GL_HOST: check the path and \"glab auth status --hostname $GL_HOST\""
+    echo "$id"
+}
+
+# Caps applied, for the output: "8 CPUs, 12g", empty when none.
+caps_text() {
+    local t=${GLR_CPUS:+$GLR_CPUS CPUs}
+    [ -z "$GLR_MEMORY" ] || t=${t:+$t, }$GLR_MEMORY
+    echo "$t"
+}
+
+start_dind() {
+    running "$DIND" && return
+    docker rm -f "$DIND" >/dev/null 2>&1 || true
+
+    # Same daemon as the slots of ghr: no TCP port, subnets of its own (see
+    # ghr). The docker executor keeps builds and caches in volumes of this
+    # daemon, not in bind mounts: nothing else to share with the runner.
+    # One budget for everything glr runs (jobs, services, nested daemons),
+    # whatever the number of jobs. Swap = memory, so no swap: a job over
+    # budget is OOM-killed inside the container instead of slowing the
+    # whole machine down through swap.
+    docker run -d --name "$DIND" --privileged --restart unless-stopped \
+        ${GLR_CPUS:+--cpus "$GLR_CPUS"} \
+        ${GLR_MEMORY:+--memory "$GLR_MEMORY" --memory-swap "$GLR_MEMORY"} \
+        --network "$NETWORK" --init --entrypoint dind \
+        --add-host=host.docker.internal:host-gateway \
+        -v "$BASE-docker:/var/lib/docker" \
+        -v "$BASE-sock:/glr" \
+        "$DIND_IMAGE" \
+        dockerd --host=unix:///var/run/docker.sock --host=unix:///glr/docker.sock \
+        --bip="$DIND_BIP" --default-address-pool="base=$DIND_POOL,size=24" \
+        ${MIRROR:+--registry-mirror=http://$MIRROR_NAME:5000} \
+        >/dev/null
+
+    local n=0
+    until docker exec "$DIND" docker info >/dev/null 2>&1; do
+        n=$((n + 1))
+        [ $n -lt 60 ] || die "dind daemon did not start"
+        sleep 1
+    done
+}
+
+# State of runner $RUNNER_ID on GitLab, in $RUNNER_STATE: "ok", "gone"
+# (only a 404: a 403 is a runner that exists, which glr must neither
+# replace nor forget), "expired" (its token is dead, gitlab-runner cannot
+# renew it) or "error" ($ERR). Dies when it is not a runner of $GL_PROJECT:
+# a/b-c and a-b/c have the same slug, so the same config.toml and
+# containers.
+check_runner() {
+    local exp
+    if ! gl_get "runners/$RUNNER_ID"; then
+        case $ERR in
+            *"HTTP 404"*) RUNNER_STATE=gone ;;
+            *"HTTP 403"*) die "runner $RUNNER_ID exists but cannot be read (${ERR#glab: }): check \"glab auth status --hostname $GL_HOST\"" ;;
+            *) RUNNER_STATE=error ;;
+        esac
+        return 0
+    fi
+    jq -e --arg p "$GL_PROJECT" \
+        'any(.projects[]?; (.path_with_namespace | ascii_downcase) == ($p | ascii_downcase))' \
+        <<<"$JSON" >/dev/null \
+        || die "runner $RUNNER_ID of $CONF/config.toml belongs to $(jq -r '[.projects[]?.path_with_namespace] | join(", ") | if . == "" then "no project" else . end' <<<"$JSON" 2>/dev/null || echo "?"), not to $GL_PROJECT: left alone"
+    RUNNER_STATE=ok
+    exp=$(jq -r '.token_expires_at // empty' <<<"$JSON") || die "runner $RUNNER_ID: unexpected answer"
+    case $exp in '' | 0001-01-01*) return 0 ;; esac
+    exp=$(date -d "$exp" +%s) || die "runner $RUNNER_ID: unexpected token_expires_at"
+    [ "$exp" -gt "$(date +%s)" ] || RUNNER_STATE=expired
+}
+
+# Set from the creation of a runner until config.toml holds its token:
+# deleted on GitLab if glr stops in between.
+NEW_RUNNER=
+
+# shellcheck disable=SC2329 # called by the trap of register
+drop_new_runner() {
+    if gl -X DELETE "runners/$NEW_RUNNER" >/dev/null 2>&1; then
+        echo "runner $NEW_RUNNER: deleted on $GL_HOST" >&2
+    else
+        echo "glr: runner $NEW_RUNNER left on $GL_HOST: delete it in the CI/CD settings of $GL_PROJECT" >&2
+    fi
+}
+
+# Reuse the runner left by a crash while GitLab still has it, otherwise
+# create one. With run_untagged, it races the shared runners for the
+# untagged jobs; the jobs with its tags only run here.
+register() {
+    local json
+    if [ -n "$RUNNER_ID" ]; then
+        check_runner
+        case $RUNNER_STATE in
+            ok) echo "runner $RUNNER_ID: reused"; return ;;
+            gone) echo "runner $RUNNER_ID: gone from $GL_HOST, creating another one" ;;
+            expired)
+                gl -X DELETE "runners/$RUNNER_ID" >/dev/null \
+                    || die "runner $RUNNER_ID: token expired, cannot delete it"
+                echo "runner $RUNNER_ID: token expired, deleted, creating another one" ;;
+            *) die "cannot read runner $RUNNER_ID: ${ERR#glab: }" ;;
+        esac
+    fi
+    json=$(gl -X POST user/runners -f runner_type=project_type -F project_id="$(project_id)" \
+        -f description="$NAME_PREFIX-$SLUG" -f tag_list="$GLR_TAGS" -F run_untagged=true \
+        -F locked=true -f access_level=not_protected) \
+        || die "cannot create a runner: Maintainer role and a token with the create_runner or api scope needed"
+    # Never print the answer: it holds the token.
+    RUNNER_ID=$(jq -r '.id // empty' <<<"$json" 2>/dev/null) || RUNNER_ID=
+    [[ $RUNNER_ID =~ ^[0-9]+$ ]] \
+        || die "unexpected answer from $GL_HOST, no runner id (keys: $(jq -r 'keys | join(",")' <<<"$json" 2>/dev/null || echo "not a JSON object"))"
+    NEW_RUNNER=$RUNNER_ID
+    trap drop_new_runner EXIT
+    TOKEN=$(jq -r '.token // empty' <<<"$json")
+    [ -n "$TOKEN" ] || die "unexpected answer from $GL_HOST for runner $RUNNER_ID, no token (keys: $(jq -r 'keys | join(",")' <<<"$json"))"
+    EXPIRES=$(jq -r '.token_expires_at // "0001-01-01T00:00:00Z"' <<<"$json")
+    OBTAINED=$(date -u +%FT%TZ)
+    echo "runner $RUNNER_ID: created on $GL_PROJECT (tags: ${GLR_TAGS:-none}, and untagged jobs)"
+}
+
+# The host, as seen from the dind daemon: its gateway on the ghr network.
+host_ip() {
+    local ip
+    ip=$(docker exec "$DIND" ip route | awk '$1 == "default" { print $3; exit }')
+    [ -n "$ip" ] || die "no default route in $DIND"
+    echo "$ip"
+}
+
+# No "gitlab-runner register": with a runner created through the API, it
+# would only write this file. gitlab-runner reloads it when it changes. The
+# /certs/client volume shares the TLS client certificates of a
+# "services: docker:dind" with the job, as on shared runners. With one
+# request for jobs at a time, long polling (up to 50s) delays the next job.
+# The token is read again just before: gitlab-runner may have renewed it
+# since glr started (image pulls, a running runner).
+write_config() {
+    local n=$1 ip=$2 tmp
+    [ -n "$NEW_RUNNER" ] || load_conf
+    [ -n "$RUNNER_ID" ] && [ -n "$TOKEN" ] || die "no runner token in $CONF/config.toml"
+    tmp=$(mktemp "$CONF/.config.toml.XXXXXX")
+    cat >"$tmp" <<EOF
+# Written by glr: changes are lost at the next "glr up".
+concurrent = $n
+check_interval = 3
+
+[[runners]]
+  name = "$NAME_PREFIX-$SLUG"
+  url = "$URL"
+  id = $RUNNER_ID
+  token = "$TOKEN"
+  token_obtained_at = ${OBTAINED:-$(date -u +%FT%TZ)}
+  token_expires_at = ${EXPIRES:-0001-01-01T00:00:00Z}
+  executor = "docker"
+  limit = $n
+  request_concurrency = $((n < 4 ? n : 4))
+  [runners.feature_flags]
+    FF_NETWORK_PER_BUILD = true
+  [runners.docker]
+    host = "unix:///glr/docker.sock"
+    image = "$GL_DEFAULT_IMAGE"
+    privileged = $GL_PRIVILEGED
+    pull_policy = ["always", "if-not-present"]
+    volumes = ["/certs/client", "/cache"]
+    extra_hosts = ["host.docker.internal:$ip"]
+EOF
+    mv -f "$tmp" "$CONF/config.toml"
+    if [ -n "$NEW_RUNNER" ]; then
+        trap - EXIT
+        NEW_RUNNER=
+    fi
+}
+
+# The runner only reaches the dind daemon through its socket: with
+# unprivileged jobs, the token and the glab credentials never enter the
+# daemon where jobs run. A privileged job in this privileged daemon sees
+# the devices of the host, so can read them.
+up() {
+    local n=${1:-1} ip
+    [[ $n =~ ^[1-9][0-9]*$ ]] || die "invalid number of jobs: $n"
+    ! draining || die "the runner is stopping: wait for \"glr down\", or run \"glr down -f\", then up"
+    (umask 077 && mkdir -p "$CONF")
+    chmod 700 "$CONF"
+    # A running runner gone from GitLab or with an expired token is started
+    # again, with another one.
+    if running "$RUNNER" && running "$DIND" && [ -n "$RUNNER_ID" ]; then
+        check_runner
+        [ "$RUNNER_STATE" != error ] || die "cannot read runner $RUNNER_ID: ${ERR#glab: }"
+    fi
+    if [ "$RUNNER_STATE" = ok ]; then
+        write_config "$n" "$(host_ip)"
+        echo "runner $RUNNER_ID: up to $(njobs "$n") at a time (reloaded by gitlab-runner, running jobs go on)"
+        # Live; memory and swap together, docker refuses a memory above the
+        # current swap. An empty variable leaves the resource as it is:
+        # removing a cap needs "glr down" then "up".
+        if [ -n "$GLR_CPUS$GLR_MEMORY" ]; then
+            docker update ${GLR_CPUS:+--cpus "$GLR_CPUS"} \
+                ${GLR_MEMORY:+--memory "$GLR_MEMORY" --memory-swap "$GLR_MEMORY"} \
+                "$DIND" >/dev/null || die "cannot update the caps of $DIND"
+            echo "dind: capped at $(caps_text)"
+        fi
+        # Started by an older glr, in the network namespace of dind.
+        case $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$RUNNER") in
+            container:*) echo "runner: in the network of $DIND, lost when it restarts: restart it to apply (glr down, then up)" ;;
+        esac
+        return
+    fi
+    docker pull -q "$GL_RUNNER_IMAGE" >/dev/null
+    docker pull -q "$DIND_IMAGE" >/dev/null
+    start_mirror
+    start_dind
+    ip=$(host_ip)
+    register
+    write_config "$n" "$ip"
+    # On the ghr network, not in the namespace of the daemon: dind restarted
+    # (dockerd OOM-killed, docker restart) would leave it running with a
+    # loopback only, never reaching GitLab again. It only uses the socket.
+    docker rm -fv "$RUNNER" >/dev/null 2>&1 || true
+    docker run -d --name "$RUNNER" --network "$NETWORK" --restart unless-stopped \
+        -v "$BASE-sock:/glr" \
+        -v "$CONF:/etc/gitlab-runner" \
+        "$GL_RUNNER_IMAGE" >/dev/null
+    echo "runner $RUNNER_ID: started, up to $(njobs "$n") at a time (log: glr logs)"
+}
+
+# SIGQUIT (the image's stop signal) is the graceful shutdown of
+# gitlab-runner: no new job, exit once the running ones are done. SIGTERM
+# cancels them, reporting them failed, within its shutdown_timeout (30s).
+# The restart policy is dropped first, so that the exit is final.
+down() {
+    local force='' err
+    case ${1:-} in
+        -f) force=1 ;;
+        '') ;;
+        *) usage >&2; exit 1 ;;
+    esac
+    # Checked first: the containers of another project with the same slug
+    # are left alone too.
+    [ -z "$RUNNER_ID" ] || check_runner
+    if running "$RUNNER"; then
+        if [ -n "$force" ]; then
+            docker update --restart no "$RUNNER" >/dev/null
+            docker stop -s TERM -t 45 "$RUNNER" >/dev/null
+        else
+            if ! draining; then
+                docker update --restart no "$RUNNER" >/dev/null
+                docker kill -s QUIT "$RUNNER" >/dev/null
+            fi
+            echo "runner: no new job, waiting for the running ones (glr down -f cancels them)"
+            docker wait "$RUNNER" >/dev/null
+        fi
+        echo "runner: stopped"
+    fi
+    docker rm -fv "$RUNNER" >/dev/null 2>&1 || true
+    docker rm -f "$DIND" >/dev/null 2>&1 || true
+    # config.toml is kept when GitLab could not delete the runner, for the
+    # next "down".
+    if [ -n "$RUNNER_ID" ]; then
+        if [ "$RUNNER_STATE" = error ]; then
+            echo "glr: runner $RUNNER_ID not deleted (${ERR#glab: }): run down again" >&2
+        elif [ "$RUNNER_STATE" = gone ] \
+            || err=$(gl -X DELETE "runners/$RUNNER_ID" 2>&1 >/dev/null) || [[ $err == *"HTTP 404"* ]]; then
+            echo "runner $RUNNER_ID: deleted on $GL_HOST"
+            rm -f "$CONF/config.toml"
+            RUNNER_ID=
+        else
+            echo "glr: runner $RUNNER_ID not deleted (${err#glab: }): run down again" >&2
+        fi
+    fi
+    stop_mirror
+}
+
+purge() {
+    local v
+    case ${1:-} in --cache | '') ;; *) usage >&2; exit 1 ;; esac
+    down -f
+    for v in "$BASE-docker" "$BASE-sock"; do
+        docker volume rm "$v" 2>/dev/null || true
+    done
+    [ -n "$RUNNER_ID" ] || rm -rf "$CONF"
+    [ "${1:-}" = --cache ] || return 0
+    any_dind && die "runners of ghr or glr are running: cache kept"
+    stop_mirror
+    # Written by the registry as root.
+    if [ -d "$CACHE_DIR/registry" ]; then
+        docker run --rm -v "$CACHE_DIR:/cache" --entrypoint rm "$MIRROR_IMAGE" -rf /cache/registry
+        echo "image cache emptied"
+    fi
+}
+
+state() {
+    if [ "$1" = "$RUNNER" ] && draining; then
+        echo "stopping, waiting for its jobs"
+    elif running "$1"; then
+        echo "running"
+    elif docker inspect "$1" >/dev/null 2>&1; then
+        echo "stopped (run: glr up, or glr down)"
+    else
+        echo "absent"
+    fi
+}
+
+dind_caps() {
+    local cpus mem
+    read -r cpus mem < <(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$DIND")
+    echo -n "caps: "
+    if [ "$cpus" -gt 0 ]; then
+        echo -n "$(awk -v n="$cpus" 'BEGIN { printf "%g", n / 1e9 }') CPUs"
+    else
+        echo -n "no CPU cap"
+    fi
+    if [ "$mem" -gt 0 ]; then
+        echo -n ", $(numfmt --to=iec "$mem")"
+    else
+        echo -n ", no memory cap"
+    fi
+    local use
+    use=$(docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' "$DIND" 2>/dev/null) \
+        && echo -n "; now $use"
+    echo
+}
+
+status() {
+    echo "Local runner ($GL_PROJECT on $GL_HOST):"
+    echo "  dind: $(state "$DIND")"
+    ! running "$DIND" || echo "    $(dind_caps)"
+    echo "  runner: $(state "$RUNNER")$(running "$RUNNER" && echo ", up to $(njobs "$CONCURRENT") at a time")"
+    if [ -n "$RUNNER_ID" ]; then
+        echo "Runner on GitLab:"
+        gl "runners/$RUNNER_ID" 2>/dev/null | jq -r '"  \(.id) \(.description): \(.status)\(if .paused then ", paused" else "" end), last contact \(.contacted_at // "never"), tags: \(.tag_list | join(","))"' \
+            || echo "  $RUNNER_ID: cannot be read on $GL_HOST"
+        gl "runners/$RUNNER_ID/jobs?status=running&per_page=100" 2>/dev/null \
+            | jq -r '.[] | "  job \(.id) \(.name) (\(.ref)): \(.web_url)"' || true
+    fi
+    if running "$MIRROR_NAME"; then
+        echo "Image cache: $(du -sh "$CACHE_DIR/registry" 2>/dev/null | cut -f1) in $CACHE_DIR"
+    fi
+}
+
+# The API only gives the whole trace: print what was appended since the
+# previous read, in bytes, and read once more after the end of the job. A
+# trace that gets shorter is not printed again.
+follow_job() {
+    local pid=$1 jid=$2 off=0 fails=0 status=unknown t last='' LC_ALL=C
+    echo "=== job $jid $3 ($4) started ==="
+    while :; do
+        if status=$(gl "projects/$pid/jobs/$jid" | jq -r .status) \
+            && t=$(gl "projects/$pid/jobs/$jid/trace" && echo .); then
+            fails=0
+            t=${t%.}
+            if [ ${#t} -gt "$off" ]; then
+                printf '%s' "${t:off}"
+                off=${#t}
+                last=${t: -1}
+            fi
+            case $status in
+                created | waiting_for_resource | preparing | pending | running | canceling) ;;
+                *) break ;;
+            esac
+        else
+            fails=$((fails + 1))
+            [ $fails -lt 10 ] || { status=unknown; break; }
+        fi
+        sleep 3
+    done
+    [ -z "$last" ] || [ "$last" = $'\n' ] || echo
+    echo "=== job $jid finished: $status ==="
+}
+
+# Lines start with a timestamp and a stream id; collapsible sections are
+# delimited by markers that the web UI hides. Then, as on a terminal, a
+# line only shows what follows its last carriage return (progress of apt,
+# dpkg). Bytes: a trace is not always valid UTF-8.
+follow_prefixed() {
+    follow_job "$@" 2>/dev/null | LC_ALL=C sed -u -E "
+        s/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z [0-9a-f]+[OE][ +]//
+        /section_(start|end):/{
+            s/section_(start|end):[0-9]+:[^[:cntrl:]]*\r(\x1b\[0K)?//g
+            /^(\x1b\[0K)*\$/d
+        }
+        s/\r+\$//
+        s/.*\r//
+        s/^/[job $2] /"
+}
+
+FOLLOWERS=()
+# shellcheck disable=SC2329 # called by the traps in follow_jobs
+stop_followers() {
+    local pgid
+    for pgid in "${FOLLOWERS[@]}"; do
+        kill -- "-$pgid" 2>/dev/null || true
+    done
+}
+
+# Each job gets a follower in a session of its own, which the trap kills
+# whole (glab, sleep, sed), as in ghr.
+follow_jobs() {
+    local pid jid name ref seen=' '
+    running "$RUNNER" && [ -n "$RUNNER_ID" ] || die "no runner running for $GL_PROJECT"
+    pid=$(project_id)
+    trap 'trap - EXIT; stop_followers; exit 130' INT TERM
+    trap stop_followers EXIT
+    echo "(waiting for jobs)"
+    while running "$RUNNER"; do
+        while IFS=$'\t' read -r jid name ref; do
+            case $seen in *" $jid "*) continue ;; esac
+            seen="$seen$jid "
+            setsid "$DIR/glr" -p "$GL_PROJECT" -H "$GL_HOST" _follow "$pid" "$jid" "$name" "$ref" &
+            FOLLOWERS+=("$!")
+        done < <(gl "runners/$RUNNER_ID/jobs?status=running&per_page=100" 2>/dev/null \
+            | jq -r '.[] | [.id, .name, .ref] | @tsv')
+        sleep 3
+    done
+    wait
+    echo "=== runner stopped ==="
+}
+
+logs() {
+    case ${1:-} in
+        --job) follow_jobs ;;
+        '')
+            docker inspect "$RUNNER" >/dev/null 2>&1 || die "no runner for $GL_PROJECT"
+            docker logs -f --tail 40 "$RUNNER" ;;
+        *) usage >&2; exit 1 ;;
+    esac
+}
+
+load_conf
+
+# "; exit" is parsed with the case: bash never reads past it, even if this
+# file is replaced while it runs.
+case $cmd in
+    up) up "$@" ;;
+    down) down "$@" ;;
+    status) status ;;
+    logs) logs "$@" ;;
+    purge) purge "$@" ;;
+    _follow) follow_prefixed "$@" ;;
+    *) usage >&2; exit 1 ;;
+esac; exit

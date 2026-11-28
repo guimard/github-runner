@@ -103,8 +103,8 @@ slots() {
     done | sort -n
 }
 
-# Slots of any repository.
-any_dind() { [ -n "$(docker ps -q --filter 'name=^ghr-.*-dind$')" ]; }
+# Slots of any repository, and the runners of glr, which share the mirror.
+any_dind() { [ -n "$(docker ps -q --filter 'name=^(ghr|glr)-.*-dind$')" ]; }
 
 # Pull-through cache of Docker Hub: images pulled by one slot are not
 # downloaded again by the others, nor after "purge".
