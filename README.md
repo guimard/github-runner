@@ -9,6 +9,9 @@ the jobs go back to GitHub-hosted runners. Workflows written for
 `ubuntu-latest` keep working: `sudo`, Docker, `services:` on `localhost`
 and `container:` jobs behave as on GitHub.
 
+The repository also has `glr`, the same idea for GitLab projects: see
+[GitLab: glr](#gitlab-glr).
+
 ## Contents
 
 - [Quick start](#quick-start)
@@ -24,6 +27,7 @@ and `container:` jobs behave as on GitHub.
 - [Security](#security)
 - [Limitations](#limitations)
 - [Troubleshooting](#troubleshooting)
+- [GitLab: glr](#gitlab-glr)
 
 ## Quick start
 
@@ -143,23 +147,23 @@ its files (`config`, `run/`, `cache/`) stay in the clone.
 `config` is a shell file sourced by `ghr`: `cp config.example config`.
 Every value can also be set in the environment.
 
-| Variable       | Default                               | Meaning                                                                                                                 |
-| -------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `REPO`         | (none)                                | Repository used without `-r` nor `GHR_REPO`.                                                                            |
-| `LABELS`       | `ghr`                                 | Extra runner labels, comma separated. GitHub always adds `self-hosted`, `Linux` and `X64`.                              |
-| `RUNNER_VAR`   | `CI_RUNNER`                           | Repository variable set to `$LABELS` while slots are up. Empty: leave the repository variables alone.                   |
-| `PACKAGES`     | (none)                                | Ubuntu packages added to the runner image, space separated, e.g. `maven`.                                               |
+| Variable       | Default                               | Meaning                                                                                                                          |
+| -------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `REPO`         | (none)                                | Repository used without `-r` nor `GHR_REPO`.                                                                                     |
+| `LABELS`       | `ghr`                                 | Extra runner labels, comma separated. GitHub always adds `self-hosted`, `Linux` and `X64`.                                       |
+| `RUNNER_VAR`   | `CI_RUNNER`                           | Repository variable set to `$LABELS` while slots are up. Empty: leave the repository variables alone.                            |
+| `PACKAGES`     | (none)                                | Ubuntu packages added to the runner image, space separated, e.g. `maven`.                                                        |
 | `APT_PROXY`    | (none)                                | Apt cache for the image build and the jobs' `apt-get`, e.g. `http://host.docker.internal:3142`: see [Image cache](#image-cache). |
-| `MIRROR`       | `1`                                   | Shared Docker Hub cache; empty to disable.                                                                              |
-| `MIRROR_TTL`   | `720h`                                | How long the cache keeps an image after pulling it.                                                                     |
-| `CACHE_DIR`    | `cache/` in the clone                 | Where the shared cache is stored.                                                                                       |
-| `NAME_PREFIX`  | `hostname -s`                         | Start of the runner names: `<prefix>-<repo>-<slot>-<random>`. Must differ between machines serving the same repository. |
-| `BASE_IMAGE`   | `myoung34/github-runner:ubuntu-noble` | Image the runner is built from.                                                                                         |
-| `IMAGE`        | `ghr-runner`                          | Name of the locally built runner image.                                                                                 |
-| `DIND_IMAGE`   | `docker:dind`                         | Image of the per-slot Docker daemon.                                                                                    |
-| `DIND_BIP`     | `10.233.0.1/24`                       | Address of the default bridge inside each slot.                                                                         |
-| `DIND_POOL`    | `10.233.0.0/16`                       | Subnets of the networks created inside each slot (services, job containers). Change it if the jobs must reach it.       |
-| `MIRROR_IMAGE` | `registry:3`                          | Image of the shared cache.                                                                                              |
+| `MIRROR`       | `1`                                   | Shared Docker Hub cache; empty to disable.                                                                                       |
+| `MIRROR_TTL`   | `720h`                                | How long the cache keeps an image after pulling it.                                                                              |
+| `CACHE_DIR`    | `cache/` in the clone                 | Where the shared cache is stored.                                                                                                |
+| `NAME_PREFIX`  | `hostname -s`                         | Start of the runner names: `<prefix>-<repo>-<slot>-<random>`. Must differ between machines serving the same repository.          |
+| `BASE_IMAGE`   | `myoung34/github-runner:ubuntu-noble` | Image the runner is built from.                                                                                                  |
+| `IMAGE`        | `ghr-runner`                          | Name of the locally built runner image.                                                                                          |
+| `DIND_IMAGE`   | `docker:dind`                         | Image of the per-slot Docker daemon.                                                                                             |
+| `DIND_BIP`     | `10.233.0.1/24`                       | Address of the default bridge inside each slot.                                                                                  |
+| `DIND_POOL`    | `10.233.0.0/16`                       | Subnets of the networks created inside each slot (services, job containers). Change it if the jobs must reach it.                |
+| `MIRROR_IMAGE` | `registry:3`                          | Image of the shared cache.                                                                                                       |
 
 ## Routing jobs: CI_RUNNER
 
@@ -303,3 +307,167 @@ The complete logs are on GitHub, as usual:
   `up` again: it rebuilds the image, which the next jobs use.
 - **Disk full**: `purge --cache`; `docker image prune` removes old
   `ghr-runner` builds.
+
+## GitLab: glr
+
+### What it does
+
+`glr` adds overflow capacity to a GitLab project. It creates, through the
+API, a **project runner** that is locked to the project, takes untagged
+jobs (`run_untagged`) and has the tags `GLR_TAGS` (default `glr`). When
+it is free, it competes with the shared (instance) runners for the
+untagged jobs: the first runner asking gets the job, and the shared
+runners stay enabled.
+
+- Nothing changes in `.gitlab-ci.yml`, in the CI/CD variables or in the
+  project settings. A job tagged `glr` only runs here.
+- It works on gitlab.com and on self-managed instances (GitLab 16 or
+  later: it uses `POST /user/runners`).
+- Unlike `ghr`, nothing stays queued after `down`: GitLab runners pull
+  their jobs, so the jobs go to the other runners.
+- Pipelines of merge requests from forks run in the fork's project, not
+  with this runner, unless a maintainer runs them in the parent project.
+
+### Quick start
+
+```
+glab auth login --hostname gitlab.example.org
+./glr -p group/project -H gitlab.example.org up 2
+./glr -p group/project -H gitlab.example.org status
+./glr -p group/project -H gitlab.example.org down
+```
+
+`up 2` starts a runner taking up to 2 jobs at a time. The first `up`
+pulls the images and takes minutes.
+
+The project is taken from, in this order: `-p group/project`, the
+`GLR_PROJECT` environment variable, `GL_PROJECT` in `config`, the
+`origin` remote of the current directory. The host: `-H`, `GLR_HOST`,
+`GL_HOST` in `config`, the host of that remote, `gitlab.com`. When `glr`
+uses the remote, it prints what it found. A `github.com` remote is
+refused (use `ghr`, or `-p`).
+
+### Requirements
+
+- Linux with Docker; your user can run `docker` (the dind container is
+  started with `--privileged`).
+- [`glab`](https://gitlab.com/gitlab-org/cli) logged in on the instance
+  (`glab auth login --hostname host`), with a token having the
+  `create_runner` and `manage_runner` scopes (or `api`).
+- The **Maintainer** role in the project.
+- `jq`.
+
+### How it works
+
+For each project, two containers, both restarted by Docker after a
+reboot (`--restart unless-stopped`, unlike the slots of `ghr`):
+
+```
+ host Docker
+ ├── ghr-mirror               registry:3, cache of Docker Hub (shared with ghr)
+ ├── glr-<slug>-dind          docker:dind, privileged, unix sockets only
+ │     └── job containers and services
+ └── glr-<slug>               gitlab-runner, docker executor
+       on the ghr network, uses the daemon through a socket
+```
+
+- `<slug>` is the project path in lower case, with `/` replaced by `-`.
+- The daemon keeps its data in the volume `glr-<slug>-docker`. The runner
+  reaches it through the socket volume `glr-<slug>-sock`, not through the
+  network, so a restarted daemon does not cut the runner off.
+- `run/glr-<slug>/config.toml` (mode 0600) holds the runner id and token.
+  It is the only state of `glr`: `down` deletes it with the runner.
+- `N` in `up N` is both `concurrent` and `limit` of the runner.
+  `gitlab-runner` reloads the file by itself: changing `N` does not
+  interrupt running jobs.
+- Docker Hub images go through the shared `ghr-mirror` (see
+  [Image cache](#image-cache)).
+
+### Commands
+
+```
+glr [-p group/project] [-H host] <command>
+```
+
+| Command         | Effect                                                                                                                                                                                                    |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `up [N]`        | Pull the images, start the daemon, create the runner on GitLab and start it, for up to N jobs at a time (default 1). On a running runner, change N and the caps live. A runner left by a crash is reused. |
+| `down`          | Stop taking jobs, wait for the running ones to end, delete the runner on GitLab, remove the containers and `config.toml`. The volumes are kept.                                                           |
+| `down -f`       | The same without waiting: running jobs are cancelled and fail.                                                                                                                                            |
+| `status`        | Local containers and caps, the runner on GitLab (status, last contact, tags), its running jobs, and the size of the image cache.                                                                          |
+| `logs`          | Follow the runner log.                                                                                                                                                                                    |
+| `logs --job`    | Follow the output of the jobs the runner takes, job after job (`[job 123] ...`).                                                                                                                          |
+| `purge`         | `down -f`, then delete the volumes of the project.                                                                                                                                                        |
+| `purge --cache` | `purge`, then empty the shared image cache. Refused while a runner of `ghr` or `glr` is running.                                                                                                          |
+
+If GitLab cannot delete the runner, `down` says so and keeps
+`config.toml`: run it again. `glr` can be called through a symlink; its
+files (`config`, `run/`, `cache/`) stay in the clone.
+
+### Configuration
+
+`glr` reads the same `config` file as `ghr`; every value can also be set
+in the environment.
+
+| Variable           | Default                       | Meaning                                                                    |
+| ------------------ | ----------------------------- | -------------------------------------------------------------------------- |
+| `GL_PROJECT`       | (none)                        | Project used without `-p` nor `GLR_PROJECT`.                               |
+| `GL_HOST`          | (none)                        | Host used without `-H` nor `GLR_HOST`. Set it along with `GL_PROJECT`.     |
+| `GLR_TAGS`         | `glr`                         | Tags of the runner, comma separated. Empty: untagged jobs only.            |
+| `GLR_CPUS`         | (none)                        | CPU cap of the whole runner, as `docker --cpus` (`8`, `1.5`).              |
+| `GLR_MEMORY`       | (none)                        | Memory cap of the whole runner, as `docker --memory` (`12g`).              |
+| `GL_RUNNER_IMAGE`  | `gitlab/gitlab-runner:latest` | Image of the runner.                                                       |
+| `GL_DEFAULT_IMAGE` | `ubuntu:24.04`                | Image of the jobs that do not set `image:`.                                |
+| `GL_PRIVILEGED`    | `false`                       | Privileged job containers: `true` or `false`. See [Security](#security-1). |
+
+These `ghr` variables apply too: `MIRROR`, `MIRROR_TTL`, `MIRROR_IMAGE`,
+`CACHE_DIR`, `DIND_IMAGE`, `DIND_BIP`, `DIND_POOL` and `NAME_PREFIX`.
+
+The caps are set on the dind container: they bound everything `glr`
+runs (jobs, services, nested daemons) together, whatever the number of
+jobs. Swap is off, so a job over the memory budget is OOM-killed instead
+of slowing the machine down. `up` on a running runner raises or lowers
+the caps live; an empty variable leaves them as they are, so removing a
+cap needs `down` then `up`.
+
+### Several machines
+
+Each machine creates its own runner, with its own id and token: they are
+independent. Set `NAME_PREFIX` when the short hostnames are equal, so
+that the runners can be told apart on GitLab. One `glab` token per
+machine is advisable.
+
+### Security
+
+- Jobs are unprivileged by default. `GL_PRIVILEGED=true` is only needed
+  for `services: docker:dind`. It makes **anyone who can push a branch
+  root on this machine**: a privileged job in the privileged daemon sees
+  the devices of the host, so it can read the `glab` token.
+- The runner is `not_protected`: jobs of protected refs, with protected
+  variables, can run here too.
+- The runner token stays in `config.toml`; with unprivileged jobs, it
+  never enters the daemon that runs them.
+
+### Limitations
+
+- Linux x64 only.
+- A change of `GLR_TAGS` applies after `down` then `up`.
+- The volume of the daemon (images, `/cache` volumes of the jobs) is
+  never pruned: `purge` empties it.
+- `logs --job` reads the whole trace of every job each 3 seconds.
+- Untagged jobs only reach this runner when it wins the race against the
+  shared runners.
+- `APT_PROXY` does not apply to `glr` jobs: their images are arbitrary.
+
+### Troubleshooting
+
+- **`up` seems stuck**: it prints its steps. The first pulls take
+  minutes. After "dind daemon did not start", read
+  `docker logs glr-<slug>-dind`; rootless Docker cannot run
+  `--privileged` containers.
+- **The runner is offline in `status`**: `glr logs`.
+- **"cannot create a runner"**: check the token scopes
+  (`create_runner`, `manage_runner` or `api`) and that you are Maintainer
+  of the project.
+- **`up` says the runner is in the network of the dind container**: it
+  was started by an older `glr`; run `down` then `up`.
