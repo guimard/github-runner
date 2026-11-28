@@ -23,6 +23,7 @@ MIRROR=${MIRROR-1}
 MIRROR_IMAGE=${MIRROR_IMAGE:-registry:3}
 MIRROR_TTL=${MIRROR_TTL:-720h}
 CACHE_DIR=${CACHE_DIR:-$DIR/cache}
+SLICE=${SLICE-ghr.slice}
 STATE=$DIR/run
 
 # Shared by the slots of every repository; slot names always end with a
@@ -37,6 +38,8 @@ log() { echo "[$(date '+%F %T')] $*"; }
     || die "invalid GHR_CPUS_PER_CONTAINER: $GHR_CPUS_PER_CONTAINER (e.g. 4 or 1.5)"
 [[ -z $GHR_MEMORY_PER_CONTAINER || ($GHR_MEMORY_PER_CONTAINER =~ ^[0-9]+[bkmgBKMG]?$ && $GHR_MEMORY_PER_CONTAINER =~ [1-9]) ]] \
     || die "invalid GHR_MEMORY_PER_CONTAINER: $GHR_MEMORY_PER_CONTAINER (e.g. 8g)"
+[[ -z $SLICE || $SLICE =~ ^[A-Za-z0-9_.-]+\.slice$ ]] \
+    || die "invalid SLICE: $SLICE (e.g. ghr.slice)"
 
 usage() {
     cat <<EOF
@@ -113,6 +116,21 @@ slots() {
 # Slots of any repository, and the runners of glr, which share the mirror.
 any_dind() { [ -n "$(docker ps -q --filter 'name=^(ghr|glr)-.*-dind$')" ]; }
 
+# The containers, and the job containers of their daemons, run in the
+# systemd slice SLICE. Its CPU weight is set once, as root (see README):
+# without it, the jobs get as much CPU as the rest of the machine.
+check_slice() {
+    [ -n "$SLICE" ] || return 0
+    command -v systemctl >/dev/null || return 0
+    [ "$(systemctl show -p CPUWeight --value "$SLICE" 2>/dev/null)" = "[not set]" ] || return 0
+    echo "$SLICE: no CPU weight, the jobs compete with the rest of the machine; to give them only idle CPU:"
+    printf '%s\n' "  printf '[Slice]\nCPUWeight=idle\n' | sudo tee /etc/systemd/system/$SLICE && sudo systemctl daemon-reload"
+}
+
+# Started by an older ghr, or with another SLICE: docker update cannot move
+# a container to another cgroup.
+in_slice() { [ "$(docker inspect -f '{{.HostConfig.CgroupParent}}' "$1" 2>/dev/null)" = "$SLICE" ]; }
+
 # Pull-through cache of Docker Hub: images pulled by one slot are not
 # downloaded again by the others, nor after "purge".
 start_mirror() {
@@ -123,6 +141,7 @@ start_mirror() {
     docker rm -f "$MIRROR_NAME" >/dev/null 2>&1 || true
     mkdir -p "$CACHE_DIR/registry"
     docker run -d --name "$MIRROR_NAME" --network "$NETWORK" --restart unless-stopped \
+        ${SLICE:+--cgroup-parent "$SLICE"} \
         -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
         -e REGISTRY_PROXY_TTL="$MIRROR_TTL" \
         -e REGISTRY_LOG_LEVEL=info \
@@ -173,6 +192,7 @@ start_dind() {
     # Caps of this container only (the runner has its own): swap = memory, so
     # no swap, a job over budget is OOM-killed instead of slowing the machine.
     docker run -d --name "$dind" --privileged --restart unless-stopped \
+        ${SLICE:+--cgroup-parent "$SLICE"} \
         ${GHR_CPUS_PER_CONTAINER:+--cpus "$GHR_CPUS_PER_CONTAINER"} \
         ${GHR_MEMORY_PER_CONTAINER:+--memory "$GHR_MEMORY_PER_CONTAINER" --memory-swap "$GHR_MEMORY_PER_CONTAINER"} \
         --network "$NETWORK" --init --entrypoint dind \
@@ -221,6 +241,7 @@ loop() {
         fi
         log "slot $i: starting runner"
         docker run --rm --name "$runner" --network "container:$dind" "${caps[@]}" \
+            ${SLICE:+--cgroup-parent "$SLICE"} \
             -e RUNNER_SCOPE=repo \
             -e REPO_URL="https://github.com/$REPO" \
             -e RUNNER_TOKEN="$token" \
@@ -351,11 +372,16 @@ up() {
         --build-arg PACKAGES="$PACKAGES" --build-arg APT_PROXY="$APT_PROXY" \
         --add-host=host.docker.internal:host-gateway -t "$IMAGE" "$DIR" >/dev/null
     docker pull -q "$DIND_IMAGE" >/dev/null
+    check_slice
     start_mirror
     for ((i = 1; i <= n; i++)); do
         if alive "$i"; then
             update_caps "$i" || true
-            echo "slot $i: already running$(slot_caps "$i")"
+            if in_slice "$BASE-$i-dind"; then
+                echo "slot $i: already running$(slot_caps "$i")"
+            else
+                echo "slot $i: already running$(slot_caps "$i"), not in SLICE (${SLICE:-empty}): \"down $i\" then \"up\" to move it"
+            fi
             continue
         fi
         start_dind "$i"

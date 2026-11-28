@@ -22,6 +22,7 @@ MIRROR=${MIRROR-1}
 MIRROR_IMAGE=${MIRROR_IMAGE:-registry:3}
 MIRROR_TTL=${MIRROR_TTL:-720h}
 CACHE_DIR=${CACHE_DIR:-$DIR/cache}
+SLICE=${SLICE-ghr.slice}
 STATE=$DIR/run
 
 # Shared with ghr: one Docker Hub cache for both.
@@ -34,6 +35,8 @@ die() { echo "glr: $*" >&2; exit 1; }
     || die "invalid GLR_CPUS: $GLR_CPUS (e.g. 8 or 1.5)"
 [[ -z $GLR_MEMORY || $GLR_MEMORY =~ ^[0-9]+[bkmgBKMG]?$ ]] \
     || die "invalid GLR_MEMORY: $GLR_MEMORY (e.g. 12g)"
+[[ -z $SLICE || $SLICE =~ ^[A-Za-z0-9_.-]+\.slice$ ]] \
+    || die "invalid SLICE: $SLICE (e.g. ghr.slice)"
 
 usage() {
     cat <<EOF
@@ -157,6 +160,21 @@ draining() {
 # Runners of ghr and glr, which share the mirror.
 any_dind() { [ -n "$(docker ps -q --filter 'name=^(ghr|glr)-.*-dind$')" ]; }
 
+# The containers, and the job containers of the daemon, run in the systemd
+# slice SLICE, shared with ghr. Its CPU weight is set once, as root (see
+# README): without it, the jobs get as much CPU as the rest of the machine.
+check_slice() {
+    [ -n "$SLICE" ] || return 0
+    command -v systemctl >/dev/null || return 0
+    [ "$(systemctl show -p CPUWeight --value "$SLICE" 2>/dev/null)" = "[not set]" ] || return 0
+    echo "$SLICE: no CPU weight, the jobs compete with the rest of the machine; to give them only idle CPU:"
+    printf '%s\n' "  printf '[Slice]\nCPUWeight=idle\n' | sudo tee /etc/systemd/system/$SLICE && sudo systemctl daemon-reload"
+}
+
+# Started by an older glr, or with another SLICE: docker update cannot move
+# a container to another cgroup.
+in_slice() { [ "$(docker inspect -f '{{.HostConfig.CgroupParent}}' "$1" 2>/dev/null)" = "$SLICE" ]; }
+
 # Pull-through cache of Docker Hub, shared with ghr: images pulled by one
 # daemon are not downloaded again by the others, nor after "purge".
 start_mirror() {
@@ -167,6 +185,7 @@ start_mirror() {
     docker rm -f "$MIRROR_NAME" >/dev/null 2>&1 || true
     mkdir -p "$CACHE_DIR/registry"
     docker run -d --name "$MIRROR_NAME" --network "$NETWORK" --restart unless-stopped \
+        ${SLICE:+--cgroup-parent "$SLICE"} \
         -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
         -e REGISTRY_PROXY_TTL="$MIRROR_TTL" \
         -e REGISTRY_LOG_LEVEL=info \
@@ -233,6 +252,7 @@ start_dind() {
     # budget is OOM-killed inside the container instead of slowing the
     # whole machine down through swap.
     docker run -d --name "$DIND" --privileged --restart unless-stopped \
+        ${SLICE:+--cgroup-parent "$SLICE"} \
         ${GLR_CPUS:+--cpus "$GLR_CPUS"} \
         ${GLR_MEMORY:+--memory "$GLR_MEMORY" --memory-swap "$GLR_MEMORY"} \
         --network "$NETWORK" --init --entrypoint dind \
@@ -395,6 +415,7 @@ up() {
         check_runner
         [ "$RUNNER_STATE" != error ] || die "cannot read runner $RUNNER_ID: ${ERR#glab: }"
     fi
+    check_slice
     if [ "$RUNNER_STATE" = ok ]; then
         write_config "$n" "$(host_ip)"
         echo "runner $RUNNER_ID: up to $(njobs "$n") at a time (reloaded by gitlab-runner, running jobs go on)"
@@ -411,6 +432,7 @@ up() {
         case $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$RUNNER") in
             container:*) echo "runner: in the network of $DIND, lost when it restarts: restart it to apply (glr down, then up)" ;;
         esac
+        in_slice "$DIND" || echo "dind: not in SLICE (${SLICE:-empty}): restart it to move it (glr down, then up)"
         return
     fi
     echo "pulling $GL_RUNNER_IMAGE and $DIND_IMAGE"
@@ -430,6 +452,7 @@ up() {
     # loopback only, never reaching GitLab again. It only uses the socket.
     docker rm -fv "$RUNNER" >/dev/null 2>&1 || true
     docker run -d --name "$RUNNER" --network "$NETWORK" --restart unless-stopped \
+        ${SLICE:+--cgroup-parent "$SLICE"} \
         -v "$BASE-sock:/glr" \
         -v "$CONF:/etc/gitlab-runner" \
         "$GL_RUNNER_IMAGE" >/dev/null

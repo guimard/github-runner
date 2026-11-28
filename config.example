@@ -29,6 +29,13 @@
 #MIRROR_TTL=720h
 #CACHE_DIR=<this directory>/cache
 
+# systemd slice of every container of ghr and glr, and of the jobs; empty:
+# system.slice, like other containers. Give it a CPU weight once, as root,
+# e.g. only the CPU the rest of the machine leaves idle:
+#   printf '[Slice]\nCPUWeight=idle\n' | sudo tee /etc/systemd/system/ghr.slice
+#   sudo systemctl daemon-reload
+#SLICE=ghr.slice
+
 #BASE_IMAGE=myoung34/github-runner:ubuntu-noble
 #IMAGE=ghr-runner
 #DIND_IMAGE=docker:dind
@@ -48,7 +55,7 @@
 #GHR_CPUS_PER_CONTAINER=
 #GHR_MEMORY_PER_CONTAINER=
 
-# GitLab (glr). MIRROR, MIRROR_TTL, MIRROR_IMAGE, CACHE_DIR, DIND_IMAGE,
+# GitLab (glr). MIRROR, MIRROR_TTL, MIRROR_IMAGE, CACHE_DIR, SLICE, DIND_IMAGE,
 # DIND_BIP, DIND_POOL and NAME_PREFIX above apply to glr too.
 
 # Caps of the whole runner (jobs, services, nested daemons), set on its dind

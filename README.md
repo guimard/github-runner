@@ -23,6 +23,7 @@ The repository also has `glr`, the same idea for GitLab projects: see
 - [Routing jobs: CI_RUNNER](#routing-jobs-ci_runner)
 - [What a job gets](#what-a-job-gets)
 - [Image cache](#image-cache)
+- [CPU priority](#cpu-priority)
 - [Logs](#logs)
 - [Security](#security)
 - [Limitations](#limitations)
@@ -157,6 +158,7 @@ Every value can also be set in the environment.
 | `MIRROR`                   | `1`                                   | Shared Docker Hub cache; empty to disable.                                                                                       |
 | `MIRROR_TTL`               | `720h`                                | How long the cache keeps an image after pulling it.                                                                              |
 | `CACHE_DIR`                | `cache/` in the clone                 | Where the shared cache is stored.                                                                                                |
+| `SLICE`                    | `ghr.slice`                           | systemd slice of the containers and the jobs, shared with `glr`; empty: `system.slice`. See [CPU priority](#cpu-priority).       |
 | `NAME_PREFIX`              | `hostname -s`                         | Start of the runner names: `<prefix>-<repo>-<slot>-<random>`. Must differ between machines serving the same repository.          |
 | `BASE_IMAGE`               | `myoung34/github-runner:ubuntu-noble` | Image the runner is built from.                                                                                                  |
 | `IMAGE`                    | `ghr-runner`                          | Name of the locally built runner image.                                                                                          |
@@ -261,6 +263,33 @@ jobs, services nor `docker build` in the jobs. When `APT_PROXY` is set
 and the cache is down, `apt-get` fails.
 
 [apt-cacher-ng]: https://www.unix-ag.uni-kl.de/~bloch/acng/
+
+## CPU priority
+
+`nice` has no effect on the jobs: with cgroup v2, it only orders the
+processes of one cgroup, and containers run in `system.slice`, which gets
+as much CPU as your session (`user.slice`). The containers of `ghr` and
+`glr` (cache, daemons, runners) run in the systemd slice `SLICE`
+(`ghr.slice`) instead, and the containers started by the jobs, created by
+the daemon of their slot, run inside it too. Give this slice a CPU weight
+once, as root:
+
+```sh
+printf '[Slice]\nCPUWeight=idle\n' | sudo tee /etc/systemd/system/ghr.slice
+sudo systemctl daemon-reload
+```
+
+`CPUWeight=idle` (systemd 251 or later) gives the jobs only the CPU that
+the rest of the machine leaves idle: stronger than `nice -n 19`, which
+still gets a share. `CPUWeight=1` gives them a small share instead (the
+default weight is 100). The weight applies at once, to running slots too;
+check it with `cat /sys/fs/cgroup/ghr.slice/cpu.idle` (`1`) or
+`cpu.weight`. `up` prints these commands while the slice has no weight.
+
+Containers started before this setting, or with another `SLICE`, stay
+where they are: `up` names them; `down` then `up` moves them. The
+runners of `ghr` move by themselves, at their next job. Disk I/O is not
+lowered: `IOWeight` needs the BFQ I/O scheduler.
 
 ## Logs
 
@@ -431,7 +460,8 @@ in the environment.
 | `GL_PRIVILEGED`    | `false`                       | Privileged job containers: `true` or `false`. See [Security](#security-1). |
 
 These `ghr` variables apply too: `MIRROR`, `MIRROR_TTL`, `MIRROR_IMAGE`,
-`CACHE_DIR`, `DIND_IMAGE`, `DIND_BIP`, `DIND_POOL` and `NAME_PREFIX`.
+`CACHE_DIR`, `DIND_IMAGE`, `DIND_BIP`, `DIND_POOL`, `NAME_PREFIX` and
+`SLICE` (see [CPU priority](#cpu-priority)).
 
 The caps are set on the dind container: they bound everything `glr`
 runs (jobs, services, nested daemons) together, whatever the number of
