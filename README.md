@@ -147,23 +147,33 @@ its files (`config`, `run/`, `cache/`) stay in the clone.
 `config` is a shell file sourced by `ghr`: `cp config.example config`.
 Every value can also be set in the environment.
 
-| Variable       | Default                               | Meaning                                                                                                                          |
-| -------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `REPO`         | (none)                                | Repository used without `-r` nor `GHR_REPO`.                                                                                     |
-| `LABELS`       | `ghr`                                 | Extra runner labels, comma separated. GitHub always adds `self-hosted`, `Linux` and `X64`.                                       |
-| `RUNNER_VAR`   | `CI_RUNNER`                           | Repository variable set to `$LABELS` while slots are up. Empty: leave the repository variables alone.                            |
-| `PACKAGES`     | (none)                                | Ubuntu packages added to the runner image, space separated, e.g. `maven`.                                                        |
-| `APT_PROXY`    | (none)                                | Apt cache for the image build and the jobs' `apt-get`, e.g. `http://host.docker.internal:3142`: see [Image cache](#image-cache). |
-| `MIRROR`       | `1`                                   | Shared Docker Hub cache; empty to disable.                                                                                       |
-| `MIRROR_TTL`   | `720h`                                | How long the cache keeps an image after pulling it.                                                                              |
-| `CACHE_DIR`    | `cache/` in the clone                 | Where the shared cache is stored.                                                                                                |
-| `NAME_PREFIX`  | `hostname -s`                         | Start of the runner names: `<prefix>-<repo>-<slot>-<random>`. Must differ between machines serving the same repository.          |
-| `BASE_IMAGE`   | `myoung34/github-runner:ubuntu-noble` | Image the runner is built from.                                                                                                  |
-| `IMAGE`        | `ghr-runner`                          | Name of the locally built runner image.                                                                                          |
-| `DIND_IMAGE`   | `docker:dind`                         | Image of the per-slot Docker daemon.                                                                                             |
-| `DIND_BIP`     | `10.233.0.1/24`                       | Address of the default bridge inside each slot.                                                                                  |
-| `DIND_POOL`    | `10.233.0.0/16`                       | Subnets of the networks created inside each slot (services, job containers). Change it if the jobs must reach it.                |
-| `MIRROR_IMAGE` | `registry:3`                          | Image of the shared cache.                                                                                                       |
+| Variable                   | Default                               | Meaning                                                                                                                          |
+| -------------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `REPO`                     | (none)                                | Repository used without `-r` nor `GHR_REPO`.                                                                                     |
+| `LABELS`                   | `ghr`                                 | Extra runner labels, comma separated. GitHub always adds `self-hosted`, `Linux` and `X64`.                                       |
+| `RUNNER_VAR`               | `CI_RUNNER`                           | Repository variable set to `$LABELS` while slots are up. Empty: leave the repository variables alone.                            |
+| `PACKAGES`                 | (none)                                | Ubuntu packages added to the runner image, space separated, e.g. `maven`.                                                        |
+| `APT_PROXY`                | (none)                                | Apt cache for the image build and the jobs' `apt-get`, e.g. `http://host.docker.internal:3142`: see [Image cache](#image-cache). |
+| `MIRROR`                   | `1`                                   | Shared Docker Hub cache; empty to disable.                                                                                       |
+| `MIRROR_TTL`               | `720h`                                | How long the cache keeps an image after pulling it.                                                                              |
+| `CACHE_DIR`                | `cache/` in the clone                 | Where the shared cache is stored.                                                                                                |
+| `NAME_PREFIX`              | `hostname -s`                         | Start of the runner names: `<prefix>-<repo>-<slot>-<random>`. Must differ between machines serving the same repository.          |
+| `BASE_IMAGE`               | `myoung34/github-runner:ubuntu-noble` | Image the runner is built from.                                                                                                  |
+| `IMAGE`                    | `ghr-runner`                          | Name of the locally built runner image.                                                                                          |
+| `DIND_IMAGE`               | `docker:dind`                         | Image of the per-slot Docker daemon.                                                                                             |
+| `DIND_BIP`                 | `10.233.0.1/24`                       | Address of the default bridge inside each slot.                                                                                  |
+| `DIND_POOL`                | `10.233.0.0/16`                       | Subnets of the networks created inside each slot (services, job containers). Change it if the jobs must reach it.                |
+| `GHR_CPUS_PER_CONTAINER`   | (none)                                | CPU cap of each container of a slot, as `docker --cpus` (`4`, `1.5`).                                                            |
+| `GHR_MEMORY_PER_CONTAINER` | (none)                                | Memory cap of each container of a slot, as `docker --memory` (`8g`).                                                             |
+| `MIRROR_IMAGE`             | `registry:3`                          | Image of the shared cache.                                                                                                       |
+
+The caps apply to each of the two containers of every slot: the runner
+(where `run:` steps and JavaScript actions run) and its dind (where
+`container:` jobs, services and Docker actions run), so a slot can use up
+to twice them. Swap is off, so a job over the memory budget is
+OOM-killed instead of slowing the machine down. `up` on running slots
+raises or lowers the caps live; an empty variable leaves them as they
+are, so removing a cap needs `down` then `up`.
 
 ## Routing jobs: CI_RUNNER
 

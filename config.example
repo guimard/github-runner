@@ -39,6 +39,15 @@
 #MIRROR_IMAGE=registry:3
 #NAME_PREFIX=$(hostname -s)
 
+# Caps of each of the two containers of every slot: the runner, where
+# "run:" steps run, and its dind, where "container:" jobs, services and
+# Docker actions run. A slot can use up to twice them. CPUs as "docker
+# --cpus" (fractions allowed), memory as "docker --memory" (swap is off: a
+# job over budget is OOM-killed). Empty: no cap. "ghr up" on running slots
+# changes them live; removing a cap needs "ghr down" then "ghr up".
+#GHR_CPUS_PER_CONTAINER=
+#GHR_MEMORY_PER_CONTAINER=
+
 # GitLab (glr). MIRROR, MIRROR_TTL, MIRROR_IMAGE, CACHE_DIR, DIND_IMAGE,
 # DIND_BIP, DIND_POOL and NAME_PREFIX above apply to glr too.
 

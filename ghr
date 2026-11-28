@@ -15,6 +15,8 @@ IMAGE=${IMAGE:-ghr-runner}
 DIND_IMAGE=${DIND_IMAGE:-docker:dind}
 DIND_BIP=${DIND_BIP:-10.233.0.1/24}
 DIND_POOL=${DIND_POOL:-10.233.0.0/16}
+GHR_CPUS_PER_CONTAINER=${GHR_CPUS_PER_CONTAINER:-}
+GHR_MEMORY_PER_CONTAINER=${GHR_MEMORY_PER_CONTAINER:-}
 RUNNER_VAR=${RUNNER_VAR-CI_RUNNER}
 NAME_PREFIX=${NAME_PREFIX:-$(hostname -s)}
 MIRROR=${MIRROR-1}
@@ -30,6 +32,11 @@ MIRROR_NAME=ghr-mirror
 
 die() { echo "ghr: $*" >&2; exit 1; }
 log() { echo "[$(date '+%F %T')] $*"; }
+
+[[ -z $GHR_CPUS_PER_CONTAINER || ($GHR_CPUS_PER_CONTAINER =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ && $GHR_CPUS_PER_CONTAINER =~ [1-9]) ]] \
+    || die "invalid GHR_CPUS_PER_CONTAINER: $GHR_CPUS_PER_CONTAINER (e.g. 4 or 1.5)"
+[[ -z $GHR_MEMORY_PER_CONTAINER || ($GHR_MEMORY_PER_CONTAINER =~ ^[0-9]+[bkmgBKMG]?$ && $GHR_MEMORY_PER_CONTAINER =~ [1-9]) ]] \
+    || die "invalid GHR_MEMORY_PER_CONTAINER: $GHR_MEMORY_PER_CONTAINER (e.g. 8g)"
 
 usage() {
     cat <<EOF
@@ -128,6 +135,24 @@ stop_mirror() {
     docker rm -f "$MIRROR_NAME" >/dev/null 2>&1 || true
 }
 
+# Current caps of the dind of slot $1, as "NanoCpus Memory" (0: no cap).
+dind_caps() { docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$BASE-$1-dind" 2>/dev/null; }
+
+# Live caps update of slot $1 (dind, and runner if there is one); memory and
+# swap together, docker refuses a memory above the current swap. An empty
+# variable leaves the resource as it is: removing a cap needs "ghr down" then
+# "up". Returns 1 on failure, "up" goes on with the other slots.
+update_caps() {
+    local i=$1 upd
+    [ -n "$GHR_CPUS_PER_CONTAINER$GHR_MEMORY_PER_CONTAINER" ] || return 0
+    upd=(${GHR_CPUS_PER_CONTAINER:+--cpus "$GHR_CPUS_PER_CONTAINER"}
+        ${GHR_MEMORY_PER_CONTAINER:+--memory "$GHR_MEMORY_PER_CONTAINER" --memory-swap "$GHR_MEMORY_PER_CONTAINER"})
+    docker update "${upd[@]}" "$BASE-$i-dind" >/dev/null \
+        || { echo "ghr: slot $i: cannot update the caps of $BASE-$i-dind" >&2; return 1; }
+    # Absent between two jobs: the next one reads the dind's caps.
+    ! running "$BASE-$i" || docker update "${upd[@]}" "$BASE-$i" >/dev/null 2>&1 || true
+}
+
 start_dind() {
     local i=$1 dind=$BASE-$1-dind
     running "$dind" && return
@@ -145,7 +170,11 @@ start_dind() {
     # daemon and keeps them in its volume: once they overlap the network of
     # the dind container, its gateway is local and the slot is offline.
     # The runner shares its /etc/hosts: host.docker.internal is the host.
+    # Caps of this container only (the runner has its own): swap = memory, so
+    # no swap, a job over budget is OOM-killed instead of slowing the machine.
     docker run -d --name "$dind" --privileged --restart unless-stopped \
+        ${GHR_CPUS_PER_CONTAINER:+--cpus "$GHR_CPUS_PER_CONTAINER"} \
+        ${GHR_MEMORY_PER_CONTAINER:+--memory "$GHR_MEMORY_PER_CONTAINER" --memory-swap "$GHR_MEMORY_PER_CONTAINER"} \
         --network "$NETWORK" --init --entrypoint dind \
         --add-host=host.docker.internal:host-gateway \
         -v "$BASE-$i-docker:/var/lib/docker" \
@@ -174,15 +203,24 @@ start_dind() {
 # fetched here, on the host: the container never sees the gh credentials,
 # which any job could otherwise read through the Docker API.
 loop() {
-    local i=$1 dind=$BASE-$1-dind runner=$BASE-$1 token
+    local i=$1 dind=$BASE-$1-dind runner=$BASE-$1 token cpus mem caps
     while [ -f "$(pidfile "$i")" ]; do
         if ! token=$(gh api -X POST "repos/$REPO/actions/runners/registration-token" -q .token); then
             log "slot $i: cannot get a registration token, retrying in 30s"
             sleep 30
             continue
         fi
+        # The loop keeps the environment it was started with: the dind, which
+        # "up" updates, says what the caps are now. Uncapped if unreadable.
+        # A job starting while "up" updates may still get the previous caps
+        # (single job, single-use runner).
+        caps=()
+        if read -r cpus mem < <(dind_caps "$i") && [[ $cpus$mem =~ ^[0-9]+$ ]]; then
+            [ "$cpus" -eq 0 ] || caps+=(--cpus "$(awk -v n="$cpus" 'BEGIN { printf "%g", n / 1e9 }')")
+            [ "$mem" -eq 0 ] || caps+=(--memory "$mem" --memory-swap "$mem")
+        fi
         log "slot $i: starting runner"
-        docker run --rm --name "$runner" --network "container:$dind" \
+        docker run --rm --name "$runner" --network "container:$dind" "${caps[@]}" \
             -e RUNNER_SCOPE=repo \
             -e REPO_URL="https://github.com/$REPO" \
             -e RUNNER_TOKEN="$token" \
@@ -316,16 +354,18 @@ up() {
     start_mirror
     for ((i = 1; i <= n; i++)); do
         if alive "$i"; then
-            echo "slot $i: already running"
+            update_caps "$i" || true
+            echo "slot $i: already running$(slot_caps "$i")"
             continue
         fi
         start_dind "$i"
+        update_caps "$i" || true
         # The loop runs while its pid file exists: create it before the loop
         # starts, then store the loop's pid (its process group, for down).
         echo $$ >"$(pidfile "$i")"
         setsid nohup "$DIR/ghr" -r "$REPO" _loop "$i" >>"$STATE/$BASE-$i.log" 2>&1 </dev/null &
         echo $! >"$(pidfile "$i")"
-        echo "slot $i: started (log: $STATE/$BASE-$i.log)"
+        echo "slot $i: started$(slot_caps "$i") (log: $STATE/$BASE-$i.log)"
     done
     if [ -n "$RUNNER_VAR" ]; then
         gh variable set "$RUNNER_VAR" --repo "$REPO" --body "$LABELS" \
@@ -367,11 +407,21 @@ purge() {
     fi
 }
 
+# ", 4 CPUs, 8G per container" for a capped slot, nothing otherwise.
+slot_caps() {
+    local cpus mem t=
+    read -r cpus mem < <(dind_caps "$1") || return 0
+    [[ $cpus$mem =~ ^[0-9]+$ ]] || return 0
+    [ "$cpus" -eq 0 ] || t=", $(awk -v n="$cpus" 'BEGIN { printf "%g", n / 1e9 }') CPUs"
+    [ "$mem" -eq 0 ] || t="$t, $(numfmt --to=iec "$mem")"
+    [ -z "$t" ] || echo "$t per container"
+}
+
 status() {
     local i state
     echo "Local slots ($REPO):"
     for i in $(slots); do
-        if alive "$i"; then state=running; else state="dead (run: ghr down $i)"; fi
+        if alive "$i"; then state=running$(slot_caps "$i"); else state="dead (run: ghr down $i)"; fi
         echo "  $i: $state"
     done
     echo "Runners on GitHub:"
